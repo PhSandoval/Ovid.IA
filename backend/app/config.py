@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     OLLAMA_EMBEDDING_MODEL: str = "nomic-embed-text"
     EMBEDDING_DIM: int = 768
     OLLAMA_TIMEOUT: int = 120
+    OLLAMA_NUM_CTX: int = 8192
+
+    # Estratégia de Qualidade & Chunking para Documentos Extensos
+    AUDITORIA_CHUNK_SIZE: int = 4000
+    AUDITORIA_CHUNK_OVERLAP: int = 400
+    GRAMATICA_CHUNK_SIZE: int = 3500
+    GRAMATICA_CHUNK_OVERLAP: int = 350
+    PADRAO_OURO_MAX_PAGES: int = 20
+    PADRAO_OURO_MAX_CHARS: int = 16000
+    MAX_CONCORRENCIA_LLM: int = 1
 
     # Microsoft OneDrive / Graph API
     ONEDRIVE_TENANT_ID: Optional[str] = None

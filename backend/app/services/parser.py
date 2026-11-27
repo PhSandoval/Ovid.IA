@@ -1,34 +1,107 @@
 import gc
 import io
-from typing import List
+import logging
+import re
+from typing import Any, Dict, List, Optional
 from docx import Document
 from fastapi import UploadFile
 import pdfplumber
 from pypdf import PdfReader
+import pypdfium2 as pdfium
+
+logger = logging.getLogger(__name__)
+
+REGEX_TITULO_ESTRUTURAL = re.compile(
+    r"^\s*(?:CL[ÁA]USULA\b|SE[ÇC][ÃA]O\b|CAP[ÍI]TULO\b|ART\.\s*\d+|DOS\s+FATOS\b|DO\s+DIREITO\b|DOS\s+PEDIDOS\b)",
+    re.IGNORECASE,
+)
 
 
-def extrair_texto_pdf_bytes(buffer: io.BytesIO) -> str:
-    """Extrai texto de um PDF em memória (io.BytesIO) usando pdfplumber com fallback para pypdf."""
-    texto_paginas: List[str] = []
+def _normalizar_texto_pagina(texto: Optional[str]) -> str:
+    if not texto:
+        return ""
+    return texto.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def extrair_paginas_pdf_bytes(
+    buffer: io.BytesIO,
+    max_pages: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Extrai texto página a página de um PDF em memória usando pypdfium2 (alta performance),
+    com fallback para pdfplumber e pypdf. Rastreia páginas escaneadas (< 30 caracteres).
+    """
     buffer.seek(0)
+    raw_bytes = buffer.read()
+    paginas: List[Dict[str, Any]] = []
+    total_paginas = 0
 
     try:
-        with pdfplumber.open(buffer) as pdf:
-            for page in pdf.pages:
-                extraido = page.extract_text()
-                if extraido:
-                    texto_paginas.append(extraido)
-    except Exception:
-        texto_paginas = []
+        doc = pdfium.PdfDocument(raw_bytes)
+        try:
+            total_paginas = len(doc)
+            limite = min(total_paginas, max_pages) if max_pages else total_paginas
+            for i in range(limite):
+                textpage = doc[i].get_textpage()
+                try:
+                    texto_limpo = _normalizar_texto_pagina(textpage.get_text_bounded())
+                finally:
+                    textpage.close()
+                paginas.append(
+                    {
+                        "pagina": i + 1,
+                        "texto": texto_limpo,
+                        "escaneada": len(texto_limpo) < 30,
+                    }
+                )
+        finally:
+            doc.close()
+    except Exception as exc_pdfium:
+        logger.warning("Fallback para pdfplumber após erro no pypdfium2: %s", exc_pdfium)
+        paginas = []
+        try:
+            with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+                total_paginas = len(pdf.pages)
+                limite = min(total_paginas, max_pages) if max_pages else total_paginas
+                for i in range(limite):
+                    texto_limpo = _normalizar_texto_pagina(pdf.pages[i].extract_text())
+                    paginas.append(
+                        {
+                            "pagina": i + 1,
+                            "texto": texto_limpo,
+                            "escaneada": len(texto_limpo) < 30,
+                        }
+                    )
+        except Exception as exc_plumber:
+            logger.warning("Fallback para pypdf após erro no pdfplumber: %s", exc_plumber)
+            leitor = PdfReader(io.BytesIO(raw_bytes))
+            total_paginas = len(leitor.pages)
+            limite = min(total_paginas, max_pages) if max_pages else total_paginas
+            for i in range(limite):
+                texto_limpo = _normalizar_texto_pagina(leitor.pages[i].extract_text())
+                paginas.append(
+                    {
+                        "pagina": i + 1,
+                        "texto": texto_limpo,
+                        "escaneada": len(texto_limpo) < 30,
+                    }
+                )
 
-    texto = "\n".join(texto_paginas).strip()
-    if texto:
-        return texto
+    paginas_escaneadas = [p["pagina"] for p in paginas if p["escaneada"]]
+    texto_completo = "\n\n".join(p["texto"] for p in paginas if p["texto"]).strip()
 
-    buffer.seek(0)
-    leitor = PdfReader(buffer)
-    texto_fallback = [p.extract_text() or "" for p in leitor.pages]
-    return "\n".join(t for t in texto_fallback if t).strip()
+    return {
+        "total_paginas": total_paginas,
+        "paginas_lidas": len(paginas),
+        "paginas": paginas,
+        "paginas_escaneadas": paginas_escaneadas,
+        "texto_completo": texto_completo,
+    }
+
+
+def extrair_texto_pdf_bytes(buffer: io.BytesIO, max_pages: Optional[int] = None) -> str:
+    """Extrai texto consolidado de um PDF em memória (io.BytesIO)."""
+    return extrair_paginas_pdf_bytes(buffer, max_pages=max_pages)["texto_completo"]
 
 
 def extrair_texto_docx_bytes(buffer: io.BytesIO) -> str:
@@ -46,11 +119,15 @@ def extrair_texto_docx_bytes(buffer: io.BytesIO) -> str:
     return "\n".join(partes).strip()
 
 
-def extrair_texto_bytes(buffer: io.BytesIO, nome_arquivo: str) -> str:
+def extrair_texto_bytes(
+    buffer: io.BytesIO,
+    nome_arquivo: str,
+    max_pages: Optional[int] = None,
+) -> str:
     """Despacha a extração de texto em memória de acordo com a extensão do arquivo."""
     nome_lower = (nome_arquivo or "").lower()
     if nome_lower.endswith(".pdf"):
-        return extrair_texto_pdf_bytes(buffer)
+        return extrair_texto_pdf_bytes(buffer, max_pages=max_pages)
     if nome_lower.endswith(".docx"):
         return extrair_texto_docx_bytes(buffer)
     if nome_lower.endswith(".txt"):
@@ -97,14 +174,18 @@ def _quebrar_bloco_grande(bloco: str, limite_caracteres: int, overlap: int) -> L
     return partes
 
 
+def _eh_inicio_estrutural(paragrafo: str) -> bool:
+    return bool(REGEX_TITULO_ESTRUTURAL.match(paragrafo or ""))
+
+
 def fatiar_texto_semantico(
     texto: str,
-    limite_caracteres: int = 800,
-    overlap: int = 200,
+    limite_caracteres: int = 4000,
+    overlap: int = 400,
 ) -> List[str]:
     """
-    Particiona o texto respeitando parágrafos, aplicando overlap real entre lotes
-    consecutivos e quebrando parágrafos gigantes que ultrapassem limite_caracteres.
+    Particiona o texto respeitando títulos jurídicos (Cláusulas/Artigos/Seções) e parágrafos,
+    aplicando overlap real entre lotes consecutivos e quebrando blocos gigantes.
     """
     texto_limpo = (texto or "").strip()
     if not texto_limpo:
@@ -133,6 +214,20 @@ def fatiar_texto_semantico(
             lote_atual = sub_blocos[-1]
             continue
 
+        # Quebra preferencialmente antes de nova cláusula quando o lote já está bem preenchido
+        if (
+            lote_atual
+            and _eh_inicio_estrutural(paragrafo)
+            and len(lote_atual) >= int(limite_caracteres * 0.55)
+        ):
+            lotes.append(lote_atual.strip())
+            cauda = _sufixo_overlap(lote_atual, overlap)
+            if cauda and len(cauda) + 2 + len(paragrafo) <= limite_caracteres:
+                lote_atual = f"{cauda}\n\n{paragrafo}"
+            else:
+                lote_atual = paragrafo
+            continue
+
         candidato = f"{lote_atual}\n\n{paragrafo}" if lote_atual else paragrafo
         if len(candidato) <= limite_caracteres:
             lote_atual = candidato
@@ -150,12 +245,62 @@ def fatiar_texto_semantico(
     return lotes
 
 
-async def extrair_texto_pdf(arquivo: UploadFile) -> str:
-    """Extrai o texto de um UploadFile PDF em memória (io.BytesIO) e limpa a RAM."""
+def extrair_lotes_com_paginas(
+    paginas: List[Dict[str, Any]],
+    limite_caracteres: int = 4000,
+    overlap: int = 400,
+) -> List[Dict[str, Any]]:
+    """
+    Agrupa páginas com marcador [PÁGINA N] em lotes semânticos preservando
+    a faixa de páginas (pagina_inicio, pagina_fim) de cada lote.
+    """
+    paginas_validas = [p for p in paginas if (p.get("texto") or "").strip()]
+    if not paginas_validas:
+        return []
+
+    marcador_re = re.compile(r"\[PÁGINA\s+(\d+)\]")
+    texto_marcado = "\n\n".join(
+        f"[PÁGINA {p['pagina']}]\n{p['texto']}" for p in paginas_validas
+    )
+    chunks = fatiar_texto_semantico(
+        texto_marcado,
+        limite_caracteres=limite_caracteres,
+        overlap=overlap,
+    )
+
+    lotes_estruturados: List[Dict[str, Any]] = []
+    ultima_pagina = paginas_validas[0]["pagina"]
+
+    for chunk in chunks:
+        encontradas = [int(n) for n in marcador_re.findall(chunk)]
+        if encontradas:
+            pagina_inicio = encontradas[0]
+            pagina_fim = encontradas[-1]
+            ultima_pagina = pagina_fim
+        else:
+            pagina_inicio = ultima_pagina
+            pagina_fim = ultima_pagina
+
+        lotes_estruturados.append(
+            {
+                "texto": chunk,
+                "pagina_inicio": pagina_inicio,
+                "pagina_fim": pagina_fim,
+            }
+        )
+
+    return lotes_estruturados
+
+
+async def extrair_paginas_pdf(
+    arquivo: UploadFile,
+    max_pages: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Lê UploadFile PDF em io.BytesIO, extrai páginas via pypdfium2 e libera RAM."""
     conteudo_bytes: bytes = await arquivo.read()
     buffer = io.BytesIO(conteudo_bytes)
     try:
-        return extrair_texto_pdf_bytes(buffer)
+        return extrair_paginas_pdf_bytes(buffer, max_pages=max_pages)
     finally:
         buffer.close()
         del buffer
@@ -163,10 +308,16 @@ async def extrair_texto_pdf(arquivo: UploadFile) -> str:
         gc.collect()
 
 
+async def extrair_texto_pdf(arquivo: UploadFile, max_pages: Optional[int] = None) -> str:
+    """Extrai texto consolidado de um UploadFile PDF em memória e limpa a RAM."""
+    info = await extrair_paginas_pdf(arquivo, max_pages=max_pages)
+    return info["texto_completo"]
+
+
 async def extrair_texto_pdf_em_lotes(
     arquivo: UploadFile,
-    limite_caracteres: int = 800,
-    overlap: int = 200,
+    limite_caracteres: int = 4000,
+    overlap: int = 400,
 ) -> List[str]:
     """Extrai texto de um PDF e particiona com sobreposição semântica real."""
     texto_completo = await extrair_texto_pdf(arquivo)

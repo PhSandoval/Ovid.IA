@@ -4,7 +4,7 @@ from datetime import datetime
 import json
 import logging
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List
 import uuid
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
@@ -28,8 +28,13 @@ from app.schemas import (
     ResultadoTriagem,
 )
 from app.services.datajud import consultar_processo_datajud
+from app.services.grounding import (
+    segmentar_autos_por_pecas,
+    selecionar_paginas_intimacoes,
+    verificar_grounding_alerta,
+)
 from app.services.padronizacao import gerar_peca_padronizada
-from app.services.parser import extrair_texto_pdf, extrair_texto_pdf_em_lotes
+from app.services.parser import extrair_lotes_com_paginas, extrair_paginas_pdf
 from app.services.prazos import calcular_prazo_fatal_str
 from app.services.vector_db import (
     adicionar_documento,
@@ -104,7 +109,10 @@ async def health_check() -> Dict[str, Any]:
 
 @app.post("/contratos/analisar")
 async def analisar_contrato(arquivo: UploadFile = File(...)):
-    """Analisa contratos em PDF por lotes com streaming de progresso (NDJSON)."""
+    """
+    Analisa contratos em PDF com extração pypdfium2, chunking por cláusula,
+    janela num_ctx explícita e verificação literal de grounding por página.
+    """
     start_time = time.time()
     logger.info("Iniciando análise de contrato (Fatiamento): %s", arquivo.filename)
 
@@ -112,16 +120,21 @@ async def analisar_contrato(arquivo: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Apenas arquivos PDF são aceitos.")
 
     try:
-        lotes = await extrair_texto_pdf_em_lotes(arquivo)
+        info_pdf = await extrair_paginas_pdf(arquivo)
+        lotes_info = extrair_lotes_com_paginas(
+            info_pdf["paginas"],
+            limite_caracteres=settings.AUDITORIA_CHUNK_SIZE,
+            overlap=settings.AUDITORIA_CHUNK_OVERLAP,
+        )
     except Exception as e:
         logger.error("Erro extraindo texto: %s", e)
         raise HTTPException(status_code=500, detail=f"Erro ao processar PDF: {str(e)}")
 
-    if not lotes:
+    if not lotes_info:
         raise HTTPException(status_code=400, detail="O documento parece estar vazio ou não possui OCR legível.")
 
     system_prompt = """
-Você é um Auditor Jurídico Sênior implacável. Analise o trecho do contrato fornecido.
+Você é um Auditor Jurídico Sênior implacável. Analise o trecho do contrato fornecido (marcado com [PÁGINA N]).
 Sua única tarefa é auditar e extrair Riscos Jurídicos de compliance e Ambiguidade Textual.
 IGNORE ERROS ORTOGRÁFICOS E GRAMATICAIS. Concentre sua inteligência puramente no risco do negócio.
 
@@ -131,9 +144,8 @@ Classifique os apontamentos em:
 
 Regras de Ouro:
 - Se a cláusula não tem nome no trecho atual, chame-a de "Trecho Analisado". NÃO INVENTE nomes.
+- Para cada alerta, informe obrigatoriamente a `pagina` (inteiro baseado em [PÁGINA N]) e um `trecho_literal` copiado exatamente do texto analisado.
 - VOCÊ DEVE ESCREVER 100% DA SUA RESPOSTA EM PORTUGUÊS DO BRASIL (PT-BR).
-
-Para não esquecer nenhum risco, preencha o campo "analise_passo_a_passo" detalhando os abusos contratuais encontrados ANTES de listar os alertas.
 
 Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutura:
 
@@ -146,6 +158,8 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
       "nivel_risco": "Risco Extremo",
       "categoria": "RISCO JURÍDICO",
       "clausula": "Nome ou número da Cláusula",
+      "pagina": 1,
+      "trecho_literal": "Citação literal copiada do trecho analisado",
       "descricao_risco": "Por que esta cláusula é abusiva ou ilegal?",
       "recomendacao": "Como reescrever a cláusula"
     }
@@ -154,33 +168,43 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
 """
 
     async def stream_generator():
-        todos_alertas = []
+        todos_alertas: List[Dict[str, Any]] = []
         risco_final = "BAIXO"
-        total_lotes = len(lotes)
+        total_lotes = len(lotes_info)
         client = _ollama_client()
+        semaforo = asyncio.Semaphore(max(1, settings.MAX_CONCORRENCIA_LLM))
 
-        for i, lote_texto in enumerate(lotes):
+        for i, lote_obj in enumerate(lotes_info):
             yield json.dumps({"status": "processando", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.02)
 
-            response = await asyncio.to_thread(
-                client.chat,
-                model=settings.OLLAMA_CHAT_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": lote_texto},
-                ],
-                format="json",
-                options={"temperature": 0.0},
-            )
+            async with semaforo:
+                response = await asyncio.to_thread(
+                    client.chat,
+                    model=settings.OLLAMA_CHAT_MODEL,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": lote_obj["texto"]},
+                    ],
+                    format="json",
+                    options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
+                )
 
             try:
                 json_resp = json.loads(response["message"]["content"])
                 alertas_lote = json_resp.get("alertas", [])
                 if isinstance(alertas_lote, list) and alertas_lote:
-                    todos_alertas.extend(alertas_lote)
+                    for alerta in alertas_lote:
+                        if isinstance(alerta, dict):
+                            todos_alertas.append(
+                                verificar_grounding_alerta(
+                                    alerta,
+                                    lote_obj["texto"],
+                                    pagina_padrao=lote_obj["pagina_inicio"],
+                                )
+                            )
 
-                risco_lote = json_resp.get("nivel_risco_geral", "BAIXO").upper()
+                risco_lote = str(json_resp.get("nivel_risco_geral", "BAIXO")).upper()
                 niveis_peso = {"BAIXO": 1, "MÉDIO": 2, "MEDIO": 2, "ALTO": 3, "EXTREMO": 4, "CRÍTICO": 4, "CRITICO": 4}
                 if niveis_peso.get(risco_lote, 1) > niveis_peso.get(risco_final, 1):
                     risco_final = risco_lote
@@ -188,12 +212,12 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
                 logger.error("Erro de JSON no lote %s: %s", i + 1, parse_e)
 
             yield json.dumps({"status": "lote_concluido", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.01)
 
         alertas_unicos = []
         descricoes_vistas = set()
         for alerta in todos_alertas:
-            desc = alerta.get("descricao_risco", "").strip().lower()
+            desc = str(alerta.get("descricao_risco", "")).strip().lower()
             if desc not in descricoes_vistas:
                 descricoes_vistas.add(desc)
                 alertas_unicos.append(alerta)
@@ -203,6 +227,9 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
             "nivel_risco_geral": risco_final,
             "total_alertas": len(alertas_unicos),
             "alertas": alertas_unicos,
+            "total_paginas": info_pdf["total_paginas"],
+            "paginas_lidas": info_pdf["paginas_lidas"],
+            "paginas_escaneadas": info_pdf["paginas_escaneadas"],
         }
         logger.info("Análise concluída em %.2fs (%s alertas).", time.time() - start_time, len(alertas_unicos))
         yield json.dumps({"status": "concluido", "resultado": resumo}) + "\n"
@@ -290,7 +317,7 @@ PARÁGRAFOS ENCONTRADOS NO ACERVO INTERNO (PGVECTOR):
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": busca.query},
                         ],
-                        options={"temperature": 0.0},
+                        options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
                         stream=True,
                     )
                     for chunk in response_stream:
@@ -344,27 +371,32 @@ async def buscar_jurisprudencia_externa(busca: QueryBusca):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# --- MÓDULO 3: Resumo de Autos ---
+# --- MÓDULO 3: Resumo de Autos (Segmentação Estrutural + Map-Reduce) ---
 
 
 @app.post("/autos/resumir")
 async def resumir_autos(arquivo: UploadFile = File(...)):
-    """Recebe PDF de petição inicial e extrai Ficha de Intake em JSON."""
+    """
+    Recebe PDF de autos processuais (mesmo com 1.000+ páginas), segmenta as peças principais,
+    executa Map-Reduce quando necessário (sem truncamento silencioso) e retorna a Ficha de Intake.
+    """
     if not arquivo.filename or not arquivo.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Apenas arquivos PDF são aceitos.")
 
     try:
-        texto = await extrair_texto_pdf(arquivo)
+        info_pdf = await extrair_paginas_pdf(arquivo)
+        seg = segmentar_autos_por_pecas(info_pdf["paginas"])
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro ao ler PDF: {str(e)}")
 
-    if not texto.strip():
+    lotes_contexto = seg["lotes_contexto"]
+    if not lotes_contexto:
         raise HTTPException(status_code=400, detail="PDF vazio ou OCR não conseguiu extrair texto.")
 
     system_prompt = """
 Você é um Auditor Jurídico sênior focado em Controladoria (Intake).
-Leia a petição inicial/documento processual fornecido e extraia as informações ESTRITAMENTE em formato JSON.
-Se o dado não existir, escreva "Não aplicável" ou "Não informado", mas não quebre a estrutura do JSON. O valor da causa deve ser um número ou string formatada.
+Leia os trechos dos autos fornecidos e extraia as informações ESTRITAMENTE em formato JSON.
+Se o dado não existir, escreva "Não aplicável" ou "Não informado", mas não quebre a estrutura do JSON.
 
 {
   "parte_autora": "Nome completo do Autor",
@@ -380,17 +412,51 @@ Se o dado não existir, escreva "Não aplicável" ou "Não informado", mas não 
 """
     try:
         client = _ollama_client()
-        response = await asyncio.to_thread(
-            client.chat,
-            model=settings.OLLAMA_CHAT_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": texto},
-            ],
-            format="json",
-            options={"temperature": 0.0},
-        )
-        return json.loads(response["message"]["content"])
+        semaforo = asyncio.Semaphore(max(1, settings.MAX_CONCORRENCIA_LLM))
+
+        async def _extrair_lote(texto_lote: str) -> Dict[str, Any]:
+            async with semaforo:
+                resp = await asyncio.to_thread(
+                    client.chat,
+                    model=settings.OLLAMA_CHAT_MODEL,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": texto_lote},
+                    ],
+                    format="json",
+                    options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
+                )
+                return json.loads(resp["message"]["content"])
+
+        if len(lotes_contexto) == 1:
+            json_resp = await _extrair_lote(lotes_contexto[0])
+        else:
+            parciais = await asyncio.gather(*[_extrair_lote(l) for l in lotes_contexto])
+            reduce_prompt = (
+                "Você recebeu extrações parciais JSON de diferentes peças de um mesmo processo judicial.\n"
+                "Consolide tudo em um único JSON final com exatamente as mesmas chaves, preservando "
+                "partes, valor da causa, tutela, síntese completa dos fatos, pedidos unificados, provas e próximo prazo.\n\n"
+                f"EXTRAÇÕES PARCIAIS:\n{json.dumps(parciais, ensure_ascii=False)}"
+            )
+            async with semaforo:
+                resp_final = await asyncio.to_thread(
+                    client.chat,
+                    model=settings.OLLAMA_CHAT_MODEL,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": reduce_prompt},
+                    ],
+                    format="json",
+                    options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
+                )
+                json_resp = json.loads(resp_final["message"]["content"])
+
+        json_resp["total_paginas"] = info_pdf["total_paginas"]
+        json_resp["paginas_analisadas"] = len(seg["paginas_selecionadas"])
+        json_resp["paginas_escaneadas"] = info_pdf["paginas_escaneadas"]
+        json_resp["indice_autos"] = seg["indice_autos"]
+        return json_resp
+
     except Exception as e:
         logger.error("Erro no módulo de Resumo de Autos: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -469,7 +535,7 @@ NÃO FAÇA CONTAS MATEMÁTICAS.
                 {"role": "user", "content": pub.texto_publicacao},
             ],
             format="json",
-            options={"temperature": 0.0},
+            options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
         )
 
         json_resp = json.loads(response["message"]["content"])
@@ -493,25 +559,29 @@ NÃO FAÇA CONTAS MATEMÁTICAS.
 
 @app.post("/contratos/revisar_gramatica")
 async def revisar_gramatica_pdf(arquivo: UploadFile = File(...)):
-    """Recebe um PDF e faz streaming da análise de Erros Ortográficos e Gramaticais."""
+    """Recebe um PDF e faz streaming da análise de Erros Ortográficos e Gramaticais por página."""
     if not arquivo.filename or not arquivo.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Apenas arquivos PDF são aceitos.")
 
-    lotes = await extrair_texto_pdf_em_lotes(arquivo, limite_caracteres=2000, overlap=300)
-    if not lotes:
+    info_pdf = await extrair_paginas_pdf(arquivo)
+    lotes_info = extrair_lotes_com_paginas(
+        info_pdf["paginas"],
+        limite_caracteres=settings.GRAMATICA_CHUNK_SIZE,
+        overlap=settings.GRAMATICA_CHUNK_OVERLAP,
+    )
+    if not lotes_info:
         raise HTTPException(status_code=400, detail="O documento parece estar vazio ou não possui OCR legível.")
 
     system_prompt = """
-Você é um Professor de Língua Portuguesa extremamente rigoroso. Analise o trecho do contrato fornecido.
+Você é um Professor de Língua Portuguesa extremamente rigoroso. Analise o trecho do contrato fornecido (marcado com [PÁGINA N]).
 Sua ÚNICA tarefa é caçar e apontar ERROS ORTOGRÁFICOS, GRAMATICAIS e DE CONCORDÂNCIA.
 IGNORE qualquer aspecto jurídico, legal ou de compliance. Foque apenas na língua portuguesa do Brasil.
 
 Regras de Ouro:
 - SÓ APONTE erro se a palavra realmente estiver escrita errada (ex: "asinar", "servissos", "nós vai").
 - NÃO sugira mudar o estilo do texto ou trocar sinônimos que já estão corretos.
+- Informe a `pagina` (inteiro baseado em [PÁGINA N]) para cada erro encontrado.
 - VOCÊ DEVE ESCREVER 100% DA SUA RESPOSTA EM PORTUGUÊS DO BRASIL (PT-BR).
-
-Para não esquecer nenhum erro, preencha o campo "analise_passo_a_passo" listando todas as palavras erradas encontradas ANTES de listar os alertas.
 
 Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutura:
 
@@ -524,6 +594,7 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
       "nivel_risco": "Risco Baixo",
       "categoria": "ERRO ORTOGRÁFICO/GRAMATICAL",
       "clausula": "Nome ou número da Cláusula",
+      "pagina": 1,
       "descricao_risco": "A palavra X foi escrita errada como Y",
       "recomendacao": "Corrigir para X"
     }
@@ -532,40 +603,46 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
 """
 
     async def stream_generator():
-        todos_alertas = []
-        total_lotes = len(lotes)
+        todos_alertas: List[Dict[str, Any]] = []
+        total_lotes = len(lotes_info)
         client = _ollama_client()
+        semaforo = asyncio.Semaphore(max(1, settings.MAX_CONCORRENCIA_LLM))
 
-        for i, lote_texto in enumerate(lotes):
+        for i, lote_obj in enumerate(lotes_info):
             yield json.dumps({"status": "processando", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.02)
 
-            response = await asyncio.to_thread(
-                client.chat,
-                model=settings.OLLAMA_CHAT_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": lote_texto},
-                ],
-                format="json",
-                options={"temperature": 0.0},
-            )
+            async with semaforo:
+                response = await asyncio.to_thread(
+                    client.chat,
+                    model=settings.OLLAMA_CHAT_MODEL,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": lote_obj["texto"]},
+                    ],
+                    format="json",
+                    options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
+                )
 
             try:
                 json_resp = json.loads(response["message"]["content"])
                 alertas_lote = json_resp.get("alertas", [])
                 if isinstance(alertas_lote, list) and alertas_lote:
-                    todos_alertas.extend(alertas_lote)
+                    for alerta in alertas_lote:
+                        if isinstance(alerta, dict):
+                            if not alerta.get("pagina"):
+                                alerta["pagina"] = lote_obj["pagina_inicio"]
+                            todos_alertas.append(alerta)
             except Exception as parse_e:
                 logger.error("Erro de JSON no lote %s: %s", i + 1, parse_e)
 
             yield json.dumps({"status": "lote_concluido", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.01)
 
         alertas_unicos = []
         descricoes_vistas = set()
         for alerta in todos_alertas:
-            desc = alerta.get("descricao_risco", "").strip().lower()
+            desc = str(alerta.get("descricao_risco", "")).strip().lower()
             if desc not in descricoes_vistas:
                 descricoes_vistas.add(desc)
                 alertas_unicos.append(alerta)
@@ -575,6 +652,8 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
             "nivel_risco_geral": "BAIXO",
             "total_alertas": len(alertas_unicos),
             "alertas": alertas_unicos,
+            "total_paginas": info_pdf["total_paginas"],
+            "paginas_escaneadas": info_pdf["paginas_escaneadas"],
         }
         yield json.dumps({"status": "concluido", "resultado": resumo}) + "\n"
 
@@ -583,16 +662,21 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
 
 @app.post("/prazos/extrair")
 async def extrair_prazos(arquivo: UploadFile = File(...)):
-    """Recebe uma intimação em PDF, extrai entidades via Ollama e calcula data fatal via CPC."""
+    """
+    Recebe PDF (inclusive autos longos), filtra páginas com atos/intimações em 100% do documento,
+    extrai entidades via Ollama com num_ctx explícito e calcula a data fatal conforme CPC.
+    """
     start_time = time.time()
-    texto_completo = await extrair_texto_pdf(arquivo)
+    info_pdf = await extrair_paginas_pdf(arquivo)
+    sel = selecionar_paginas_intimacoes(info_pdf["paginas"])
+    lotes = sel["lotes"]
 
-    if not texto_completo.strip():
+    if not lotes:
         raise HTTPException(status_code=400, detail="O documento parece estar vazio ou não possui OCR legível.")
 
     system_prompt = """
 Você é um Analista de Controladoria Jurídica.
-Sua tarefa é ler publicações, intimações ou andamentos processuais e extrair metadados crus.
+Sua tarefa é ler publicações, intimações ou andamentos processuais (marcados com [PÁGINA N]) e extrair metadados crus.
 
 Regras:
 1. Identifique o NÚMERO DO PROCESSO.
@@ -616,43 +700,62 @@ Responda ESTRITAMENTE em JSON seguindo este modelo:
 }
 """
     client = _ollama_client()
-    response = await asyncio.to_thread(
-        client.chat,
-        model=settings.OLLAMA_CHAT_MODEL,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": texto_completo},
-        ],
-        format="json",
-        options={"temperature": 0.0},
-    )
+    semaforo = asyncio.Semaphore(max(1, settings.MAX_CONCORRENCIA_LLM))
+    alertas_brutos: List[Dict[str, Any]] = []
 
-    try:
-        json_resp = json.loads(response["message"]["content"])
-        alertas = json_resp.get("alertas", [])
+    for lote_texto in lotes:
+        async with semaforo:
+            response = await asyncio.to_thread(
+                client.chat,
+                model=settings.OLLAMA_CHAT_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": lote_texto},
+                ],
+                format="json",
+                options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
+            )
+        try:
+            json_resp = json.loads(response["message"]["content"])
+            alertas_lote = json_resp.get("alertas", [])
+            if isinstance(alertas_lote, list):
+                alertas_brutos.extend(a for a in alertas_lote if isinstance(a, dict))
+        except Exception as e:
+            logger.error("Erro no parse de prazos em lote: %s", e)
 
-        for alerta in alertas:
-            dias_prazo = alerta.get("dias_prazo")
-            data_pub_str = alerta.get("data_publicacao")
+    alertas: List[Dict[str, Any]] = []
+    vistos = set()
+    for alerta in alertas_brutos:
+        chave = (
+            str(alerta.get("numero_processo", "")).strip(),
+            str(alerta.get("tipo_ato_judicial", "")).strip().lower(),
+            str(alerta.get("data_publicacao", "")).strip(),
+        )
+        if chave in vistos:
+            continue
+        vistos.add(chave)
 
-            if dias_prazo is not None and data_pub_str:
-                try:
-                    data_pub = datetime.strptime(data_pub_str, "%d/%m/%Y").date()
-                    alerta["data_fatal"] = calcular_prazo_fatal_str(
-                        data_publicacao=data_pub,
-                        dias_uteis=int(dias_prazo),
-                    )
-                except (ValueError, TypeError):
-                    alerta["data_fatal"] = "Erro no formato da data"
-            else:
-                alerta["data_fatal"] = "Dados insuficientes para cálculo"
-    except Exception as e:
-        logger.error("Erro no parse de prazos: %s", e)
-        alertas = []
+        dias_prazo = alerta.get("dias_prazo")
+        data_pub_str = alerta.get("data_publicacao")
+        if dias_prazo is not None and data_pub_str:
+            try:
+                data_pub = datetime.strptime(data_pub_str, "%d/%m/%Y").date()
+                alerta["data_fatal"] = calcular_prazo_fatal_str(
+                    data_publicacao=data_pub,
+                    dias_uteis=int(dias_prazo),
+                )
+            except (ValueError, TypeError):
+                alerta["data_fatal"] = "Erro no formato da data"
+        else:
+            alerta["data_fatal"] = "Dados insuficientes para cálculo"
+        alertas.append(alerta)
 
     return {
         "status": "concluido",
         "tempo_processamento": time.time() - start_time,
+        "total_paginas": info_pdf["total_paginas"],
+        "paginas_com_atos": sel["paginas_selecionadas"],
+        "paginas_escaneadas": info_pdf["paginas_escaneadas"],
         "resultados": alertas,
     }
 

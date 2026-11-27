@@ -10,6 +10,9 @@ class AlertaRisco(BaseModel):
     clausula: str
     descricao_risco: str
     recomendacao: str
+    pagina: Optional[int] = None
+    trecho_literal: Optional[str] = None
+    verificado_no_texto: Optional[bool] = None
 
 
 class ResumoAuditoria(BaseModel):
@@ -18,6 +21,8 @@ class ResumoAuditoria(BaseModel):
     nivel_risco_geral: str
     total_alertas: int
     alertas: List[AlertaRisco]
+    total_paginas: Optional[int] = None
+    paginas_escaneadas: List[int] = []
 
 
 class DocumentoIndexacao(BaseModel):

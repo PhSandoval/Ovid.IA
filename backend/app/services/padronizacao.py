@@ -39,7 +39,11 @@ def _obter_padrao_ouro(
         buffer_memoria = None
         try:
             buffer_memoria = baixar_arquivo_memoria(item_id)
-            texto_integral = extrair_texto_bytes(buffer_memoria, buffer_memoria.name)
+            texto_integral = extrair_texto_bytes(
+                buffer_memoria,
+                buffer_memoria.name,
+                max_pages=settings.PADRAO_OURO_MAX_PAGES,
+            )
             if texto_integral.strip():
                 return texto_integral, "onedrive_full_document", nome_arquivo
         except Exception as exc:
@@ -104,7 +108,7 @@ adaptando integralmente para os fatos informados pelo usuário.
 NÃO deixe placeholders como [INSERIR], {{{{campo}}}} ou XXXX no texto; se algum dado não foi informado, use redação jurídica adequada sem inventar CPFs/CNPJs falsos.
 
 PADRÃO OURO DE REFERÊNCIA ({origem_padrao}):
-{referencia_ouro[:12000]}
+{referencia_ouro[:settings.PADRAO_OURO_MAX_CHARS]}
 """
         user_msg = f"FATOS DO CASO:\n{fatos_brutos}\n\nRedija a peça completa."
         if feedback_anterior:
@@ -120,7 +124,7 @@ PADRÃO OURO DE REFERÊNCIA ({origem_padrao}):
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_msg},
             ],
-            options={"temperature": 0.1},
+            options={"temperature": 0.1, "num_ctx": settings.OLLAMA_NUM_CTX},
         )
         return response["message"]["content"]
 

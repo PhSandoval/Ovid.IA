@@ -25,6 +25,16 @@ if "peca_resultado" not in st.session_state:
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
 
+
+def _exibir_aviso_escaneadas(paginas_escaneadas):
+    if paginas_escaneadas:
+        amostra = ", ".join(str(p) for p in paginas_escaneadas[:10])
+        sufixo = "..." if len(paginas_escaneadas) > 10 else ""
+        st.warning(
+            f"⚠️ {len(paginas_escaneadas)} página(s) parecem escaneadas (imagem sem OCR legível): "
+            f"pág(s). {amostra}{sufixo}. Essas páginas precisam de OCR prévio para análise completa."
+        )
+
 st.sidebar.title("⚖️ Ovid.IA")
 st.sidebar.markdown("---")
 menu = st.sidebar.radio(
@@ -103,6 +113,11 @@ if menu == "Auditoria de Contratos":
 
     if st.session_state.auditoria_resultado:
         dados = st.session_state.auditoria_resultado
+        _exibir_aviso_escaneadas(dados.get("paginas_escaneadas"))
+
+        if dados.get("total_paginas"):
+            st.caption(f"📄 Páginas lidas: {dados.get('paginas_lidas', dados['total_paginas'])} de {dados['total_paginas']}")
+
         if dados["total_alertas"] > 0:
             st.success(f"Foram encontrados {dados['total_alertas']} alerta(s).")
         else:
@@ -113,7 +128,8 @@ if menu == "Auditoria de Contratos":
         for alerta in dados["alertas"]:
             nivel = alerta.get("nivel_risco", "BAIXO").upper()
             categoria = alerta.get("categoria", "RISCO JURÍDICO")
-            titulo_alerta = f"[{categoria}] **{nivel}** | {alerta.get('clausula', 'Sem Cláusula')}"
+            pagina_info = f" | Pág. {alerta['pagina']}" if alerta.get("pagina") else ""
+            titulo_alerta = f"[{categoria}] **{nivel}** | {alerta.get('clausula', 'Sem Cláusula')}{pagina_info}"
 
             if "EXTREMO" in nivel or "CRÍTICO" in nivel:
                 st.error(f"🚩 {titulo_alerta}")
@@ -123,6 +139,10 @@ if menu == "Auditoria de Contratos":
                 st.warning(f"🤔 {titulo_alerta}")
             else:
                 st.warning(f"⚠️ {titulo_alerta}")
+
+            if alerta.get("trecho_literal"):
+                selo = "✅ Citação verificada no PDF" if alerta.get("verificado_no_texto") else "⚠️ Conferir trecho no original"
+                st.caption(f"{selo}: \"{alerta['trecho_literal']}\"")
 
             st.write(f"**Descrição:** {alerta.get('descricao_risco', '')}")
             st.write(f"**Recomendação:** {alerta.get('recomendacao', '')}")
@@ -191,13 +211,15 @@ elif menu == "Revisão Gramatical":
 
     if st.session_state.gramatica_resultado:
         dados = st.session_state.gramatica_resultado
+        _exibir_aviso_escaneadas(dados.get("paginas_escaneadas"))
         if dados["total_alertas"] > 0:
             st.success(f"Foram encontrados {dados['total_alertas']} erro(s) ortográfico(s).")
         else:
             st.success("Nenhum erro ortográfico ou de concordância encontrado!")
 
         for alerta in dados["alertas"]:
-            titulo_alerta = f"[ERRO ORTOGRÁFICO] **BAIXO** | {alerta.get('clausula', 'Sem Cláusula')}"
+            pagina_info = f" | Pág. {alerta['pagina']}" if alerta.get("pagina") else ""
+            titulo_alerta = f"[ERRO ORTOGRÁFICO] **BAIXO** | {alerta.get('clausula', 'Sem Cláusula')}{pagina_info}"
             st.info(f"✍️ {titulo_alerta}")
             st.write(f"**O que está errado:** {alerta.get('descricao_risco', '')}")
             st.write(f"**Como corrigir:** {alerta.get('recomendacao', '')}")
@@ -450,6 +472,20 @@ elif menu == "Resumo de Autos":
     if st.session_state.intake_resultado:
         dados = st.session_state.intake_resultado
         st.success("Ficha de Intake gerada com sucesso!")
+        _exibir_aviso_escaneadas(dados.get("paginas_escaneadas"))
+
+        if dados.get("total_paginas"):
+            st.caption(
+                f"📊 Cobertura: {dados.get('paginas_analisadas', dados['total_paginas'])} "
+                f"de {dados['total_paginas']} página(s) analisadas (peças processuais priorizadas)."
+            )
+
+        if dados.get("indice_autos"):
+            with st.expander("📑 Índice Estrutural dos Autos"):
+                for bloco in dados["indice_autos"]:
+                    st.write(
+                        f"- **{bloco.get('tipo')}**: págs. {bloco.get('pagina_inicio')}–{bloco.get('pagina_fim')}"
+                    )
 
         col1, col2 = st.columns(2)
         with col1:
@@ -510,6 +546,7 @@ elif menu == "Gestão de Prazos":
 
     if st.session_state.prazos_resultado:
         dados = st.session_state.prazos_resultado
+        _exibir_aviso_escaneadas(dados.get("paginas_escaneadas"))
         alertas = dados.get("resultados", [])
         st.success(f"🎯 Extração Concluída em {dados.get('tempo_processamento', 0):.1f} segundos!")
 

@@ -133,7 +133,7 @@ Responda ESTRITAMENTE em JSON com esta estrutura:
                 {"role": "user", "content": user_prompt},
             ],
             format="json",
-            options={"temperature": 0.0},
+            options={"temperature": 0.0, "num_ctx": settings.OLLAMA_NUM_CTX},
         )
         dados = json.loads(resp["message"]["content"])
         problemas = dados.get("problemas") or []
