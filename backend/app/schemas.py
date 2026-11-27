@@ -121,3 +121,45 @@ class AlertaPrazo(BaseModel):
 
 class ResultadoTriagem(BaseModel):
     alertas: List[AlertaPrazo]
+
+
+# --- ENTERPRISE SCHEMAS (Auth, Playbooks & Jobs) ---
+
+
+class RequisicaoLogin(BaseModel):
+    email: str
+    senha: str
+
+
+class RespostaLogin(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    usuario: Dict[str, Any]
+
+
+class RequisicaoCriarUsuario(BaseModel):
+    email: str
+    nome: str
+    senha: str
+    perfil: Literal["admin", "advogado", "auditor"] = "advogado"
+
+
+class RequisicaoPlaybook(BaseModel):
+    nome: str
+    area: str
+    descricao: str = ""
+    regras: List[str]
+
+
+class RespostaJob(BaseModel):
+    id: str
+    tipo: str
+    usuario_email: str
+    nome_arquivo: Optional[str] = None
+    status: str
+    progresso: int
+    etapa_atual: str
+    resultado: Optional[Dict[str, Any]] = None
+    erro: Optional[str] = None
+    criado_em: str
+    atualizado_em: str

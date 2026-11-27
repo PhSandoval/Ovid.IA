@@ -1,20 +1,20 @@
 # Arquitetura Técnica — Ovid.IA (Enterprise Air-Gap)
 
-Este documento descreve a arquitetura técnica atual do **Ovid.IA**, detalhando o modelo *Compound AI*, a camada de persistência híbrida em PostgreSQL (`pgvector` + Full-Text Search), o pipeline de ingestão *In-Memory* via Microsoft Graph API, os mecanismos de qualidade e escala para documentos de 1.000+ páginas e as topologias de implantação.
+Este documento descreve a arquitetura técnica completa do **Ovid.IA**, detalhando o modelo *Compound AI*, a camada de persistência híbrida em PostgreSQL (`pgvector` + Full-Text Search + Reranker), o pipeline *In-Memory* via Microsoft Graph API, os módulos Enterprise (Autenticação JWT/RBAC, Auditoria LGPD, Playbooks Jurídicos, Jobs Assíncronos e OCR sob demanda) e as topologias de produção.
 
 ---
 
 ## 1. Visão Geral (Compound AI Air-Gap)
 
-O Ovid.IA separa responsabilidades entre **inferência probabilística** (executada localmente em modelos Ollama/vLLM sem envio de dados à nuvem pública) e **garantias determinísticas em Python**:
-
-| Responsabilidade | Camada Probabilística (LLM Local) | Camada Determinística (Python / API Oficial) |
+| Responsabilidade | Camada Probabilística (LLM Local) | Camada Determinística / Infraestrutura |
 | :--- | :--- | :--- |
-| **Auditoria de Contratos** | Identifica riscos jurídicos e ambiguidade com `pagina` e `trecho_literal`. | `grounding.py` valida se a citação existe no PDF (`verificado_no_texto`). |
-| **Resumo de Autos (Intake)** | Extrai JSON estruturado e consolida Map-Reduce. | `segmentar_autos_por_pecas` cria índice estrutural e filtra anexos repetitivos. |
+| **Auditoria de Contratos** | Identifica riscos jurídicos e ambiguidade guiados por Playbook (`playbooks.py`). | `grounding.py` valida citação literal e página no PDF (`verificado_no_texto`). |
+| **Resumo de Autos (Intake)** | Extrai JSON estruturado e consolida via Map-Reduce. | `segmentar_autos_por_pecas` cria índice estrutural e filtra anexos repetitivos. |
+| **Busca Jurisprudencial (RAG)** | Redige parecer estritamente ancorado em streaming. | HNSW cosseno + FTS `tsvector` (RRF `k=60`) + `reranker.py` no topo. |
 | **Prazos Processuais** | Extrai número do processo, ato e dias do prazo (NER). | `prazos.py` + `holidays` aplica Art. 219, 220 (recesso) e 224 (CPC). |
 | **Padronização de Peças** | Redige peça clonando Padrão Ouro + Juiz LLM-as-a-Judge. | `qa_circuit_breaker.py` valida CPF/CNPJ (Mod-11), CNJ, datas e placeholders. |
 | **Consulta Judicial** | — | `datajud.py` consulta diretamente a API oficial do CNJ via Elasticsearch. |
+| **Governança & Escala** | — | `auth.py` (JWT/bcrypt), `audit.py` (logs LGPD), `jobs.py` (202 Async), `ocr.py` (Tesseract). |
 
 ---
 
@@ -31,22 +31,22 @@ graph TD
     Advogado(("Usuário / Advogado"))
 
     subgraph "Frontend"
-        UI["Streamlit UI (7 Módulos + Exportação DOCX)"]
+        UI["Streamlit UI (8 Módulos + Login + Governança)"]
     end
 
     subgraph "Backend FastAPI (Stateless)"
         API["main.py (Routers, Lifespan, CORS, /health)"]
+        Sec["auth.py (JWT/bcrypt) + audit.py (LGPD)"]
         Cfg["config.py (pydantic-settings)"]
-        Parser["parser.py (pypdfium2 + BytesIO + Overlap)"]
-        Grounding["grounding.py (Verificação Literal + Map-Reduce)"]
-        Pad["padronizacao.py (RAG Small-to-Big)"]
+        Parser["parser.py (pypdfium2 + ocr.py + Overlap)"]
+        Grounding["grounding.py + playbooks.py + jobs.py"]
+        Pad["padronizacao.py + reranker.py"]
         QA["qa_circuit_breaker.py (Mod-11 + LLM Judge)"]
         Prazos["prazos.py (CPC + Feriados + Recesso)"]
-        Classif["classificador.py (Metadados Jurídicos)"]
     end
 
-    subgraph "Persistência Híbrida"
-        PG[("PostgreSQL 16 + pgvector + tsvector")]
+    subgraph "Persistência Híbrida & Governança"
+        PG[("PostgreSQL 16 + pgvector + tsvector + Tabelas Enterprise")]
     end
 
     subgraph "Integrações"
@@ -60,8 +60,9 @@ graph TD
     end
 
     Advogado -->|"Interage via Browser"| UI
-    UI -->|"REST / NDJSON"| API
+    UI -->|"REST + Bearer JWT / NDJSON"| API
     API --- Cfg
+    API --> Sec
     API --> Parser
     API --> Grounding
     API --> Pad
@@ -76,17 +77,16 @@ graph TD
 
     API -->|"Embeddings e Inferência"| Ollama
     API -->|"Pool ThreadedConnectionPool"| PG
-    Classif -.->|"Enriquece Metadados no ETL"| PG
 
     class UI frontend;
-    class API,Cfg,Parser,Grounding,Pad,QA,Prazos,Classif backend;
+    class API,Sec,Cfg,Parser,Grounding,Pad,QA,Prazos backend;
     class Ollama ia;
     class PG db;
 ```
 
 ---
 
-## 3. Fluxo de Sequência — RAG Small-to-Big + QA Disjuntor
+## 3. Fluxo de Sequência — RAG Small-to-Big + Reranker + QA Disjuntor
 
 ```mermaid
 sequenceDiagram
@@ -94,21 +94,21 @@ sequenceDiagram
     actor Adv as Advogado
     participant UI as Streamlit UI
     participant API as FastAPI (/pecas/padronizar)
-    participant PG as PostgreSQL + pgvector
+    participant PG as PostgreSQL + pgvector + Reranker
     participant OD as OneDrive (Graph API)
     participant LLM as Ollama (Chat + Judge)
     participant QA as QA Circuit Breaker
 
     Adv->>UI: Informa tipo_peca, categoria e fatos_brutos
-    UI->>API: POST /pecas/padronizar
+    UI->>API: POST /pecas/padronizar (Bearer JWT se AUTH_ENABLED=true)
     API->>LLM: Gera embedding da consulta (768D)
-    API->>PG: Busca Híbrida RRF (filtro JSONB + HNSW cosseno + FTS)
+    API->>PG: Busca Híbrida RRF + Reranker Jurídico
     PG-->>API: Top precedentes + metadados (onedrive_item_id)
 
     alt onedrive_item_id presente e credenciais configuradas
         API->>OD: Download integral para io.BytesIO (RAM)
         OD-->>API: Stream binário (PDF/DOCX)
-        Note over API: Extrai texto com pypdfium2/docx (até 20 págs) e executa gc.collect()
+        Note over API: Extrai texto com pypdfium2/OCR/docx e executa gc.collect()
     else Fallback local
         Note over API: Usa trechos recuperados do pgvector
     end
@@ -121,75 +121,37 @@ sequenceDiagram
         LLM-->>QA: JSON {aprovado, pontuacao, problemas, sugestoes}
     end
 
+    API->>PG: Grava evento na trilha audit_logs
     API-->>UI: RespostaPadronizacao (texto_gerado + relatorio_qa)
     UI-->>Adv: Exibe peça, selo QA e botão de exportação DOCX
 ```
 
 ---
 
-## 4. Camada de Persistência Híbrida (`vector_db.py`)
+## 4. Camada de Persistência (`PostgreSQL 16 + pgvector`)
 
-O módulo `backend/app/services/vector_db.py` utiliza `psycopg2.pool.ThreadedConnectionPool` (gerenciado pelo `lifespan` do FastAPI) e não executa side-effects de conexão durante a importação.
-
-### Schema da Tabela `jurisprudencia`
-```sql
-CREATE EXTENSION IF NOT EXISTS vector;
-
-CREATE TABLE IF NOT EXISTS jurisprudencia (
-    id UUID PRIMARY KEY,
-    texto TEXT NOT NULL,
-    metadados JSONB NOT NULL DEFAULT '{}'::jsonb,
-    vetor VECTOR(768),
-    texto_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('portuguese', texto)) STORED
-);
-```
-
-### Índices Criados Automaticamente em `inicializar_banco()`
-- `idx_jurisprudencia_vetor_hnsw`: índice **HNSW** com operador de distância de cosseno (`vector_cosine_ops`, `<=>`).
-- `idx_jurisprudencia_metadados_gin`: índice **GIN** sobre `metadados` para pré-filtros `JSONB` (`metadados @> %s::jsonb`).
-- `idx_jurisprudencia_onedrive_item_id`: índice B-Tree funcional em `(metadados->>'onedrive_item_id')` para garantir idempotência instantânea no ETL.
-- `idx_jurisprudencia_tsv_gin`: índice **GIN** em `texto_tsv` para Full-Text Search em língua portuguesa.
-
-### Busca Híbrida com Reciprocal Rank Fusion (RRF)
-Em `buscar_similaridade(..., hibrida=True)`:
-1. A subconsulta `sem` ranqueia os top candidatos pela distância de cosseno (`vetor <=> query_vec`), aplicando opcionalmente o pré-filtro `metadados @> filtros`.
-2. A subconsulta `fts` ranqueia correspondências lexicais via `plainto_tsquery('portuguese', query)` e `ts_rank` (essencial para artigos de lei, súmulas e números exatos).
-3. As listas são fundidas por **RRF (`1.0 / (60 + rank)`)**, preservando retorno vetorial mesmo quando a consulta não possui termos exatos no FTS.
+O pool `ThreadedConnectionPool` gerencia conexões para 5 tabelas principais (com fallback resiliente em memória em modo offline/testes para governança e jobs):
+1. `jurisprudencia`: `id UUID`, `texto TEXT`, `metadados JSONB`, `vetor VECTOR(768)`, `texto_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('portuguese', texto)) STORED` + índices HNSW (`vector_cosine_ops`), GIN (`metadados`), B-Tree (`onedrive_item_id`) e GIN (`texto_tsv`).
+2. `usuarios`: contas (`admin`, `advogado`, `auditor`) com senha protegida por `bcrypt`.
+3. `audit_logs`: trilha imutável de acessos, módulos acionados, recursos e latência.
+4. `playbooks_juridicos`: diretrizes do escritório por área jurídica injetadas dinamicamente no auditor.
+5. `jobs_processamento`: fila e histórico de processamentos assíncronos (`202 Accepted`) com progresso percentual e resultado persistido.
 
 ---
 
 ## 5. Engenharia para Documentos Extensos (1.000+ Páginas)
 
-Para lidar com processos e contratos longos mantendo alta qualidade sem truncamento silencioso:
-
-1. **Extração com `pypdfium2` e Rastreamento de Páginas:**
-   - `extrair_paginas_pdf_bytes` lê página a página em alta velocidade (com fallback para `pdfplumber` e `pypdf`), marcando páginas com `< 30` caracteres como `escaneada=True`.
-   - O Frontend alerta o advogado sobre quais páginas precisam de OCR prévio.
-2. **Janela de Contexto Explícita (`OLLAMA_NUM_CTX=8192`):**
-   - Todas as chamadas ao Ollama informam explicitamente `num_ctx`, evitando o corte silencioso do padrão de 2.048 tokens.
-3. **Chunking Estrutural por Cláusula (`parser.py`):**
-   - Auditoria utiliza blocos de `AUDITORIA_CHUNK_SIZE=4000` (`overlap=400`) e Revisão Gramatical `GRAMATICA_CHUNK_SIZE=3500` (`overlap=350`).
-   - O fatiamento detecta cabeçalhos (`CLÁUSULA`, `SEÇÃO`, `CAPÍTULO`, `ART.`, `DOS FATOS`, `DO DIREITO`, `DOS PEDIDOS`) para evitar separar uma regra contratual de suas exceções.
-4. **Verificação de Grounding e Segmentação (`grounding.py`):**
-   - **Auditoria (`/contratos/analisar`):** exige `pagina` e `trecho_literal` no JSON do modelo e valida via `verificar_grounding_alerta` se o trecho existe de fato no texto do lote (`verificado_no_texto`).
-   - **Resumo de Autos (`/autos/resumir`):** `segmentar_autos_por_pecas` varre 100% das páginas, gera o `indice_autos` (Inicial, Emenda, Contestação, Réplica, Laudo, Sentença, Acórdão, Recurso, Decisão), descarta anexos repetitivos (notas fiscais, boletos, comprovantes) e executa **Map-Reduce** quando há múltiplos blocos de contexto.
-   - **Gestão de Prazos (`/prazos/extrair`):** `selecionar_paginas_intimacoes` inspeciona 100% das páginas em documentos com mais de 10 páginas buscando gatilhos de intimação/prazo e processa todos os lotes relevantes com deduplicação.
+1. **`pypdfium2` + OCR Sob Demanda (`ocr.py`):** páginas digitais são extraídas em milissegundos; páginas escaneadas (`< 30` caracteres) acionam `pytesseract` (`OCR_IDIOMA=por`) exclusivamente em memória RAM (até `OCR_MAX_PAGINAS`) quando o Tesseract está disponível no host/container.
+2. **Janela `OLLAMA_NUM_CTX=8192` e Chunking por Cláusula:** `AUDITORIA_CHUNK_SIZE=4000` (`overlap=400`) evitando corte no meio de cláusulas contratuais.
+3. **Verificação Literal & Segmentação (`grounding.py`):** citações validadas contra o PDF (`verificado_no_texto`), segmentação de peças processuais com descarte de anexos repetitivos + Map-Reduce no `/autos/resumir`, e triagem de alta revocação no `/prazos/extrair`.
+4. **Jobs Assíncronos (`/jobs/contratos/analisar`, `/jobs/autos/resumir`):** evitam timeouts HTTP e permitem que o advogado acompanhe o progresso e consulte o resultado na aba **Histórico & Governança**.
 
 ---
 
-## 6. Segurança, Privacidade e Conformidade LGPD
-
-- **Inferência 100% Air-Gap:** Nenhum dado de cliente é enviado a APIs generativas externas.
-- **Processamento Exclusivo em RAM:** Arquivos do OneDrive e uploads do usuário trafegam em `io.BytesIO`, sendo encerrados e coletados via `gc.collect()` logo após a extração.
-- **MSAL Singleton Seguro:** `onedrive_service.py` mantém uma única instância de `ConfidentialClientApplication` para reaproveitar cache de token em memória via Client Credentials Flow (`Files.Read.All`).
-- **Higiene de Repositório:** `.gitignore` bloqueia `.env`, `Acervo_Clientes/`, `data/inventario_*.csv`, `*.pdf`, `*.mp4` e `diagram.png`. O módulo `classificador.py` não contém nomes de clientes reais.
-
----
-
-## 7. Topologias de Implantação e Escala
+## 6. Topologias de Implantação
 
 | Cenário | Infraestrutura | Configuração Recomendada |
 | :--- | :--- | :--- |
-| **Desenvolvimento Local** | MacBook / Workstation + Docker (`pgvector`) + Ollama | `OLLAMA_CHAT_MODEL=hermes3:8b`, `MAX_CONCORRENCIA_LLM=1` |
-| **Servidor Dedicado On-Premise** | Linux com 1–2× GPU NVIDIA (24–48 GB VRAM) + `vLLM` (ou Mac Studio 64–128 GB) + VPN corporativa | Modelos `qwen2.5:14b`/`32b`, embeddings `bge-m3` (ajustar `EMBEDDING_DIM=1024`), `MAX_CONCORRENCIA_LLM=8` |
-| **Cloud Privada (AWS VPC Isolada)** | Amazon ECS (FastAPI/Streamlit) + Amazon RDS PostgreSQL (`pgvector`) + EC2 GPU (`g6.xlarge` / `g5.xlarge`) com `vLLM` | Auto-stop noturno/fins de semana para economia de GPU, `MAX_CONCORRENCIA_LLM=8..16` |
+| **Desenvolvimento Local** | MacBook / Workstation + Docker (`postgres-vector`) + Ollama | `AUTH_ENABLED=false`, `MAX_CONCORRENCIA_LLM=1` |
+| **Full-Stack Containerizado / Escritório** | `docker compose up -d --build` em PC Linux com GPU NVIDIA + `vLLM` (ou Mac Studio) + VPN | `AUTH_ENABLED=true`, `JWT_SECRET_KEY` forte, `RERANKER_MODE=cross_encoder`, `MAX_CONCORRENCIA_LLM=8` |
+| **Cloud Privada (AWS VPC Isolada)** | Amazon ECS (`backend`/`frontend`) + Amazon RDS (`pgvector`) + EC2 GPU (`g6.xlarge` / `g5.xlarge`) | Auto-stop noturno/FDS, `AUTH_ENABLED=true`, `MAX_CONCORRENCIA_LLM=8..16` |

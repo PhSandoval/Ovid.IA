@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     OLLAMA_TIMEOUT: int = 120
     OLLAMA_NUM_CTX: int = 8192
 
-    # Estratégia de Qualidade & Chunking para Documentos Extensos
+    # Estratégia de Qualidade, Reranker, OCR & Chunking
     AUDITORIA_CHUNK_SIZE: int = 4000
     AUDITORIA_CHUNK_OVERLAP: int = 400
     GRAMATICA_CHUNK_SIZE: int = 3500
@@ -42,6 +42,20 @@ class Settings(BaseSettings):
     PADRAO_OURO_MAX_PAGES: int = 20
     PADRAO_OURO_MAX_CHARS: int = 16000
     MAX_CONCORRENCIA_LLM: int = 1
+    RERANKER_ENABLED: bool = True
+    RERANKER_MODE: str = "hybrid_lexical"
+    RERANKER_MODEL: str = "BAAI/bge-reranker-v2-m3"
+    OCR_SOB_DEMANDA_ENABLED: bool = True
+    OCR_IDIOMA: str = "por"
+    OCR_MAX_PAGINAS: int = 30
+
+    # Segurança, Autenticação JWT & RBAC
+    AUTH_ENABLED: bool = False
+    JWT_SECRET_KEY: str = "ovidia-dev-secret-change-in-production"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_EXPIRE_MINUTES: int = 480
+    ADMIN_INITIAL_EMAIL: str = "admin@ovidia.local"
+    ADMIN_INITIAL_PASSWORD: str = "admin123"
 
     # Microsoft OneDrive / Graph API
     ONEDRIVE_TENANT_ID: Optional[str] = None

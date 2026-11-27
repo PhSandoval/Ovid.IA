@@ -1,0 +1,85 @@
+{
+  "prazos_cpc": [
+    {
+      "nome": "Exclui dia do começo + pula fim de semana e 7 de setembro",
+      "data_publicacao": "2026-09-03",
+      "dias_uteis": 2,
+      "uf": "SP",
+      "eh_disponibilizacao": false,
+      "esperado": "2026-09-08"
+    },
+    {
+      "nome": "Disponibilização sexta antes de feriado (Art. 224 §2º CPC)",
+      "data_publicacao": "2026-09-04",
+      "dias_uteis": 1,
+      "uf": "SP",
+      "eh_disponibilizacao": true,
+      "esperado": "2026-09-09"
+    },
+    {
+      "nome": "Suspensão integral do recesso forense (20/12 a 20/01 - Art. 220 CPC)",
+      "data_publicacao": "2026-12-18",
+      "dias_uteis": 2,
+      "uf": "SP",
+      "eh_disponibilizacao": false,
+      "esperado": "2027-01-22"
+    },
+    {
+      "nome": "Prazo 15 dias úteis com feriado 12/10",
+      "data_publicacao": "2026-10-05",
+      "dias_uteis": 5,
+      "uf": "SP",
+      "eh_disponibilizacao": false,
+      "esperado": "2026-10-13"
+    }
+  ],
+  "grounding_literal": [
+    {
+      "nome": "Citação literal com quebra de linha",
+      "texto_lote": "[PÁGINA 4]\nCLÁUSULA 8 - DO FORO\nFica eleito o foro da Comarca de Miami, Flórida,\ncom renúncia expressa de qualquer outro.",
+      "trecho_literal": "eleito o foro da Comarca de Miami, Flórida, com renúncia expressa",
+      "esperado": true
+    },
+    {
+      "nome": "Citação alucinada fora do documento",
+      "texto_lote": "[PÁGINA 4]\nCLÁUSULA 8 - DO FORO\nFica eleito o foro da Comarca de São Paulo/SP.",
+      "trecho_literal": "arbitragem obrigatória na Câmara de Comércio de Paris",
+      "esperado": false
+    }
+  ],
+  "qa_deterministico": [
+    {
+      "nome": "Peça válida sem placeholders",
+      "texto": "EXCELENTÍSSIMO SENHOR DOUTOR JUIZ DE DIREITO. A empresa Alpha Ltda, CNPJ 11.222.333/0001-81, representada por João da Silva, CPF 529.982.247-25, requer a procedência em 10/10/2026.",
+      "esperado_valido": true
+    },
+    {
+      "nome": "CNPJ e CPF com dígito verificador inválido",
+      "texto": "EXCELENTÍSSIMO SENHOR DOUTOR JUIZ DE DIREITO. A empresa Beta Ltda, CNPJ 11.222.333/0001-99, e CPF 529.982.247-00, requerem citação em 10/10/2026.",
+      "esperado_valido": false
+    },
+    {
+      "nome": "Placeholder esquecido e data impossível",
+      "texto": "EXCELENTÍSSIMO SENHOR DOUTOR JUIZ DE DIREITO. O autor [INSERIR NOME] firmou contrato em 31/02/2026 com a ré.",
+      "esperado_valido": false
+    }
+  ],
+  "reranker_juridico": [
+    {
+      "query": "Súmula 385 STJ negativação indevida anotação preexistente",
+      "candidato_relevante": "Consoante a Súmula 385 do STJ, da anotação irregular em cadastro de proteção ao crédito não cabe indenização por dano moral quando preexistente legítima inscrição.",
+      "candidatos_ruido": [
+        "Trata-se de contrato de locação comercial com reajuste pelo IGP-M e garantia por fiança bancária.",
+        "Recurso trabalhista sobre horas extras e intervalo intrajornada em regime de escala."
+      ]
+    },
+    {
+      "query": "Art. 224 CPC contagem de prazo em dias úteis",
+      "candidato_relevante": "Nos termos do Art. 224 do CPC, os prazos serão contados excluindo o dia do começo e incluindo o dia do vencimento em dias úteis.",
+      "candidatos_ruido": [
+        "Dissolução parcial de sociedade limitada por quebra de affectio societatis.",
+        "Cobrança de IPTU e taxa condominial em atraso."
+      ]
+    }
+  ]
+}

@@ -12,7 +12,11 @@ httpx
 ollama
 pdfplumber
 pypdf
+pypdfium2
+pytesseract
 python-docx
 holidays
+PyJWT
+bcrypt
 streamlit
 pytest

@@ -11,6 +11,7 @@ from psycopg2.pool import ThreadedConnectionPool
 
 from app.config import settings
 from app.services.embeddings import gerar_embedding
+from app.services.reranker import reranquear_resultados
 
 logger = logging.getLogger(__name__)
 
@@ -245,13 +246,15 @@ def buscar_similaridade(
     limite: int = 3,
     filtros_metadados: Optional[Dict[str, Any]] = None,
     hibrida: bool = True,
+    usar_reranker: bool = True,
 ) -> List[Dict[str, Any]]:
     """
-    Busca documentos semelhantes no pgvector com pré-filtro opcional de metadados JSONB
-    e fusão híbrida RRF (distância de cosseno <=> + PostgreSQL Full-Text Search).
+    Busca documentos semelhantes no pgvector com pré-filtro opcional de metadados JSONB,
+    fusão híbrida RRF (cosseno <=> + FTS) e reranking opcional no topo.
     """
     vetor_query = gerar_embedding(query)
-    candidatos = max(limite * 4, 20)
+    limite_busca = max(limite * 4, 12) if (usar_reranker and settings.RERANKER_ENABLED) else limite
+    candidatos = max(limite_busca * 2, 20)
     filtro_json = Json(filtros_metadados) if filtros_metadados else None
 
     with get_db_connection(register_pgvector=True) as conn:
@@ -310,7 +313,7 @@ def buscar_similaridade(
                 params.extend([vetor_query, candidatos, query, query])
                 if filtro_json is not None:
                     params.append(filtro_json)
-                params.extend([candidatos, vetor_query, limite])
+                params.extend([candidatos, vetor_query, limite_busca])
             else:
                 sql = f"""
                 SELECT
@@ -327,12 +330,12 @@ def buscar_similaridade(
                 params = [vetor_query]
                 if filtro_json is not None:
                     params.append(filtro_json)
-                params.append(limite)
+                params.append(limite_busca)
 
             cur.execute(sql, tuple(params))
             resultados = cur.fetchall()
 
-            return [
+            docs = [
                 {
                     "id": row[0],
                     "texto_recuperado": row[1],
@@ -342,5 +345,8 @@ def buscar_similaridade(
                 }
                 for row in resultados
             ]
+            if usar_reranker and settings.RERANKER_ENABLED:
+                return reranquear_resultados(query, docs, limite=limite)
+            return docs[:limite]
         finally:
             cur.close()

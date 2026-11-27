@@ -9,6 +9,9 @@ import pdfplumber
 from pypdf import PdfReader
 import pypdfium2 as pdfium
 
+from app.config import settings
+from app.services.ocr import extrair_texto_ocr_pagina, ocr_disponivel
+
 logger = logging.getLogger(__name__)
 
 REGEX_TITULO_ESTRUTURAL = re.compile(
@@ -38,6 +41,8 @@ def extrair_paginas_pdf_bytes(
 
     try:
         doc = pdfium.PdfDocument(raw_bytes)
+        ocr_ativo = settings.OCR_SOB_DEMANDA_ENABLED and ocr_disponivel()
+        ocr_usado_count = 0
         try:
             total_paginas = len(doc)
             limite = min(total_paginas, max_pages) if max_pages else total_paginas
@@ -47,11 +52,23 @@ def extrair_paginas_pdf_bytes(
                     texto_limpo = _normalizar_texto_pagina(textpage.get_text_bounded())
                 finally:
                     textpage.close()
+
+                ocr_aplicado = False
+                if len(texto_limpo) < 30 and ocr_ativo and ocr_usado_count < settings.OCR_MAX_PAGINAS:
+                    texto_ocr = _normalizar_texto_pagina(
+                        extrair_texto_ocr_pagina(doc, i, idioma=settings.OCR_IDIOMA)
+                    )
+                    ocr_usado_count += 1
+                    if len(texto_ocr) >= 30:
+                        texto_limpo = texto_ocr
+                        ocr_aplicado = True
+
                 paginas.append(
                     {
                         "pagina": i + 1,
                         "texto": texto_limpo,
                         "escaneada": len(texto_limpo) < 30,
+                        "ocr_aplicado": ocr_aplicado,
                     }
                 )
         finally:
@@ -88,6 +105,7 @@ def extrair_paginas_pdf_bytes(
                 )
 
     paginas_escaneadas = [p["pagina"] for p in paginas if p["escaneada"]]
+    paginas_ocr_aplicado = [p["pagina"] for p in paginas if p.get("ocr_aplicado")]
     texto_completo = "\n\n".join(p["texto"] for p in paginas if p["texto"]).strip()
 
     return {
@@ -95,6 +113,7 @@ def extrair_paginas_pdf_bytes(
         "paginas_lidas": len(paginas),
         "paginas": paginas,
         "paginas_escaneadas": paginas_escaneadas,
+        "paginas_ocr_aplicado": paginas_ocr_aplicado,
         "texto_completo": texto_completo,
     }
 
