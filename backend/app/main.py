@@ -1,51 +1,120 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from pydantic import BaseModel
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime
+import json
 import logging
 import time
+from typing import Any, Dict
+import uuid
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+import ollama
+from pydantic import BaseModel
+import requests
+
+from app.config import settings
+from app.schemas import (
+    AlertaPrazo,
+    DocumentoIndexacao,
+    PublicacaoDO,
+    QueryBusca,
+    RequisicaoPadronizacao,
+    RequisicaoRedacao,
+    RespostaBuscaRAG,
+    RespostaPadronizacao,
+    RespostaRedacao,
+    ResultadoTriagem,
+)
+from app.services.datajud import consultar_processo_datajud
+from app.services.padronizacao import gerar_peca_padronizada
+from app.services.parser import extrair_texto_pdf, extrair_texto_pdf_em_lotes
+from app.services.prazos import calcular_prazo_fatal_str
+from app.services.vector_db import (
+    adicionar_documento,
+    buscar_similaridade,
+    close_pool,
+    inicializar_banco,
+    verificar_saude_banco,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
-import uuid
-from typing import List, Dict, Any
-from datetime import date
 
-from app.schemas import (
-    ResumoAuditoria, AlertaRisco, DocumentoIndexacao, ResultadoBusca,
-    RespostaBuscaRAG,
-    ResumoAutos, RequisicaoRedacao, RespostaRedacao,
-    PublicacaoDO, AlertaPrazo, ResultadoTriagem
-)
-import ollama
-import json
-from app.services.parser import extrair_texto_pdf_em_lotes, extrair_texto_pdf
-from app.services.vector_db import adicionar_documento, buscar_similaridade
-from app.services.prazos import calcular_prazo_fatal
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        await asyncio.to_thread(inicializar_banco)
+    except Exception as exc:
+        logger.warning("PostgreSQL indisponível durante inicialização da API: %s", exc)
+    yield
+    close_pool()
+
 
 app = FastAPI(
-    title="Ovid.IA Backend", 
-    description="API para o Módulo de Auditoria de Contratos e Serviços Jurídicos",
-    version="1.0.0"
+    title="Ovid.IA Backend",
+    description="API para o Copiloto Jurídico Air-Gap (Auditoria, RAG PGVector, Small-to-Big e Datajud)",
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-from fastapi.responses import StreamingResponse
-import asyncio
+cors_origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()] or ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=cors_origins != ["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _ollama_client() -> ollama.Client:
+    return ollama.Client(host=settings.OLLAMA_BASE_URL, timeout=settings.OLLAMA_TIMEOUT)
+
+
+@app.get("/health")
+async def health_check() -> Dict[str, Any]:
+    """Verifica conectividade com PostgreSQL + pgvector e servidor Ollama local."""
+    db_ok = await asyncio.to_thread(verificar_saude_banco)
+    ollama_ok = False
+    try:
+        resp = await asyncio.to_thread(
+            requests.get,
+            f"{settings.OLLAMA_BASE_URL.rstrip('/')}/api/tags",
+            timeout=3,
+        )
+        ollama_ok = resp.status_code == 200
+    except Exception:
+        ollama_ok = False
+
+    status = "ok" if (db_ok and ollama_ok) else "degraded"
+    return {
+        "status": status,
+        "postgres_pgvector": "online" if db_ok else "offline",
+        "ollama": "online" if ollama_ok else "offline",
+        "modelos": {
+            "chat": settings.OLLAMA_CHAT_MODEL,
+            "rag": settings.OLLAMA_RAG_MODEL,
+            "embedding": settings.OLLAMA_EMBEDDING_MODEL,
+        },
+    }
+
 
 @app.post("/contratos/analisar")
 async def analisar_contrato(arquivo: UploadFile = File(...)):
-    """
-    Endpoint (Sprint 1 modificado) para analisar contratos massivos em formato PDF.
-    Extrai o texto em lotes (Chunking) e faz streaming do progresso (SSE/JSONLines) para o Frontend.
-    """
+    """Analisa contratos em PDF por lotes com streaming de progresso (NDJSON)."""
     start_time = time.time()
-    logger.info(f"Iniciando análise de contrato (Fatiamento): {arquivo.filename}")
-    
-    if not arquivo.filename.lower().endswith('.pdf'):
+    logger.info("Iniciando análise de contrato (Fatiamento): %s", arquivo.filename)
+
+    if not arquivo.filename or not arquivo.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Apenas arquivos PDF são aceitos.")
 
     try:
         lotes = await extrair_texto_pdf_em_lotes(arquivo)
     except Exception as e:
-        logger.error(f"Erro extraindo texto: {e}")
+        logger.error("Erro extraindo texto: %s", e)
         raise HTTPException(status_code=500, detail=f"Erro ao processar PDF: {str(e)}")
 
     if not lotes:
@@ -53,7 +122,7 @@ async def analisar_contrato(arquivo: UploadFile = File(...)):
 
     system_prompt = """
 Você é um Auditor Jurídico Sênior implacável. Analise o trecho do contrato fornecido.
-Sua única tarefa é auditar e extrair Riscos Jurídicos de compliance e Ambiguidade Textual. 
+Sua única tarefa é auditar e extrair Riscos Jurídicos de compliance e Ambiguidade Textual.
 IGNORE ERROS ORTOGRÁFICOS E GRAMATICAIS. Concentre sua inteligência puramente no risco do negócio.
 
 Classifique os apontamentos em:
@@ -88,61 +157,39 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
         todos_alertas = []
         risco_final = "BAIXO"
         total_lotes = len(lotes)
-        
+        client = _ollama_client()
+
         for i, lote_texto in enumerate(lotes):
-            # Avisa o frontend que INICIOU o lote X (0% deste lote)
-            yield json.dumps({
-                "status": "processando",
-                "lote_atual": i + 1,
-                "total_lotes": total_lotes
-            }) + "\n"
-            # Força o FastAPI a disparar o pacote pela rede imediatamente antes de travar no Ollama
-            await asyncio.sleep(0.1)
-            
-            logger.info(f"Analisando lote {i+1} de {total_lotes}...")
-            
-            # Executa o Ollama em uma thread separada para NÃO bloquear o Event Loop do FastAPI
+            yield json.dumps({"status": "processando", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
+            await asyncio.sleep(0.05)
+
             response = await asyncio.to_thread(
-                ollama.chat,
-                model='hermes3:8b',
+                client.chat,
+                model=settings.OLLAMA_CHAT_MODEL,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": lote_texto}
+                    {"role": "user", "content": lote_texto},
                 ],
-                format='json',
-                options={"temperature": 0.0}
+                format="json",
+                options={"temperature": 0.0},
             )
-            
+
             try:
-                json_resp = json.loads(response['message']['content'])
-                
-                # Só adiciona na matriz final se de fato existirem alertas na lista
+                json_resp = json.loads(response["message"]["content"])
                 alertas_lote = json_resp.get("alertas", [])
-                if isinstance(alertas_lote, list) and len(alertas_lote) > 0:
+                if isinstance(alertas_lote, list) and alertas_lote:
                     todos_alertas.extend(alertas_lote)
-                    
-                # Hierarquia de risco: EXTREMO > ALTO > MÉDIO > BAIXO
+
                 risco_lote = json_resp.get("nivel_risco_geral", "BAIXO").upper()
-                
                 niveis_peso = {"BAIXO": 1, "MÉDIO": 2, "MEDIO": 2, "ALTO": 3, "EXTREMO": 4, "CRÍTICO": 4, "CRITICO": 4}
-                peso_atual = niveis_peso.get(risco_final, 1)
-                peso_lote = niveis_peso.get(risco_lote, 1)
-                
-                if peso_lote > peso_atual:
+                if niveis_peso.get(risco_lote, 1) > niveis_peso.get(risco_final, 1):
                     risco_final = risco_lote
-                    
             except Exception as parse_e:
-                logger.error(f"Erro de JSON no lote {i+1}: {parse_e}")
-                
-            # Avisa o frontend que TERMINOU o lote X (100% deste lote)
-            yield json.dumps({
-                "status": "lote_concluido",
-                "lote_atual": i + 1,
-                "total_lotes": total_lotes
-            }) + "\n"
-            await asyncio.sleep(0.05)
-                
-        # Remove duplicatas exatas geradas pela sobreposição (Overlap) de lotes
+                logger.error("Erro de JSON no lote %s: %s", i + 1, parse_e)
+
+            yield json.dumps({"status": "lote_concluido", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
+            await asyncio.sleep(0.02)
+
         alertas_unicos = []
         descricoes_vistas = set()
         for alerta in todos_alertas:
@@ -150,168 +197,163 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
             if desc not in descricoes_vistas:
                 descricoes_vistas.add(desc)
                 alertas_unicos.append(alerta)
-                
-        # Monta a resposta final
+
         resumo = {
             "nome_arquivo": arquivo.filename,
             "nivel_risco_geral": risco_final,
             "total_alertas": len(alertas_unicos),
-            "alertas": alertas_unicos
+            "alertas": alertas_unicos,
         }
-        
-        logger.info(f"Análise concluída em {time.time() - start_time:.2f}s com {len(alertas_unicos)} alertas consolidados.")
-        
-        # Envia o resultado final
-        yield json.dumps({
-            "status": "concluido",
-            "resultado": resumo
-        }) + "\n"
+        logger.info("Análise concluída em %.2fs (%s alertas).", time.time() - start_time, len(alertas_unicos))
+        yield json.dumps({"status": "concluido", "resultado": resumo}) + "\n"
 
     return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
 
-# --- MÓDULO 2: Busca de Jurisprudência (Motor RAG Local) ---
+
+# --- MÓDULO 2: Busca de Jurisprudência (Motor RAG PostgreSQL + pgvector) ---
+
 
 @app.post("/jurisprudencia/indexar", response_model=Dict[str, Any])
 async def indexar_jurisprudencia(doc: DocumentoIndexacao):
-    """
-    Endpoint para vetorizar e salvar jurisprudência no banco local ChromaDB.
-    Recebe um texto e seus metadados (como número do processo, tribunal).
-    """
+    """Vetoriza e salva jurisprudência no PostgreSQL com extensão pgvector."""
     id_unico = str(uuid.uuid4())
     try:
-        adicionar_documento(id_doc=id_unico, texto=doc.texto, metadados=doc.metadados)
+        await asyncio.to_thread(
+            adicionar_documento,
+            texto=doc.texto,
+            metadados=doc.metadados,
+            id_doc=id_unico,
+        )
         return {
-            "status": "sucesso", 
-            "id_documento": id_unico, 
-            "mensagem": "Documento indexado com sucesso no ChromaDB local."
+            "status": "sucesso",
+            "id_documento": id_unico,
+            "mensagem": "Documento indexado com sucesso no PostgreSQL (pgvector).",
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro ao indexar documento: {str(e)}")
 
-class QueryBusca(BaseModel):
-    query: str
-
-from fastapi.responses import StreamingResponse
 
 @app.post("/jurisprudencia/buscar")
 async def buscar_jurisprudencia(busca: QueryBusca):
-    """
-    Busca semântica no banco vetorial local e geração de resposta (RAG) COM STREAMING (Qwen 3B).
-    """
+    """Busca híbrida no PostgreSQL (pgvector + FTS) e geração com streaming via Ollama."""
     async def stream_generator():
         try:
-            # 1. Recuperação Vetorial (ChromaDB)
-            resultados = buscar_similaridade(query=busca.query, limite=3)
-            
+            resultados = await asyncio.to_thread(
+                buscar_similaridade,
+                query=busca.query,
+                limite=busca.limite,
+                filtros_metadados=busca.filtros_metadados,
+                hibrida=busca.hibrida,
+            )
+
             if not resultados:
                 yield json.dumps({"status": "no_results"}) + "\n"
                 return
-                
-            # 2. Enviar as fontes (Precedentes) primeiro para a tela
+
             fontes_serializaveis = [
                 {
-                    "texto_recuperado": r['texto_recuperado'],
-                    "score": r['score'],
-                    "metadados": r['metadados']
-                } for r in resultados
+                    "texto_recuperado": r["texto_recuperado"],
+                    "score": r["score"],
+                    "metadados": r["metadados"],
+                }
+                for r in resultados
             ]
             yield json.dumps({"status": "fontes", "fontes": fontes_serializaveis}) + "\n"
-            await asyncio.sleep(0.05)
-            
-            # 3. Geração Aumentada por Recuperação (Ollama com Streaming e Qwen)
-            contexto_textos = "\n\n---\n\n".join([f"Documento:\n{r['texto_recuperado']}" for r in resultados])
-            
+            await asyncio.sleep(0.02)
+
+            contexto_textos = "\n\n---\n\n".join(
+                [f"Documento:\n{r['texto_recuperado']}" for r in resultados]
+            )
+
             system_prompt = f"""
 Você é o Ovid.IA, um assistente jurídico de pesquisa sênior.
 Sua missão é redigir um parecer respondendo à dúvida do usuário com base ESTRITAMENTE nos parágrafos (precedentes) fornecidos abaixo.
 
 DIRETRIZES CRÍTICAS:
 1. NÃO INVENTE precedentes nem adicione doutrinas ou leis que não estejam no texto.
-2. CUIDADO COM GENERALIZAÇÕES: Os textos abaixo podem ser acórdãos de casos específicos. Diferencie o que é uma "Tese Jurídica Geral" (ex: STJ entende que cabe dano moral em regra X) do que é o "Desfecho Factual" de um caso isolado (ex: "neste processo específico, o autor perdeu porque faltou prova").
+2. CUIDADO COM GENERALIZAÇÕES: Os textos abaixo podem ser acórdãos de casos específicos. Diferencie o que é uma "Tese Jurídica Geral" do que é o "Desfecho Factual" de um caso isolado.
 3. Use um tom consultivo e profissional, explicando o entendimento dos tribunais com base na amostra fornecida.
 4. Se os parágrafos não abordarem o tema da pergunta, diga com educação que não há informações suficientes na base local.
 
-PARÁGRAFOS ENCONTRADOS NO CHROMADB:
+PARÁGRAFOS ENCONTRADOS NO ACERVO INTERNO (PGVECTOR):
 {contexto_textos}
 """
-            
-            # Executa o chat do Ollama com stream=True para pegar palavra por palavra
-            response_stream = ollama.chat(
-                model='qwen2.5:3b',
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": busca.query}
-                ],
-                options={"temperature": 0.0},
-                stream=True
-            )
-            
-            for chunk in response_stream:
-                token = chunk['message']['content']
-                if token:
-                    # Envia cada token (palavra) na mesma hora para o frontend
-                    yield json.dumps({"status": "token", "token": token}) + "\n"
-                    
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
+            client = _ollama_client()
+
+            def _produzir_tokens():
+                try:
+                    response_stream = client.chat(
+                        model=settings.OLLAMA_RAG_MODEL,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": busca.query},
+                        ],
+                        options={"temperature": 0.0},
+                        stream=True,
+                    )
+                    for chunk in response_stream:
+                        token = chunk["message"]["content"]
+                        if token:
+                            loop.call_soon_threadsafe(queue.put_nowait, ("token", token))
+                    loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+                except Exception as exc:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("erro", str(exc)))
+
+            produtor_task = asyncio.create_task(asyncio.to_thread(_produzir_tokens))
+
+            while True:
+                tipo, valor = await queue.get()
+                if tipo == "token":
+                    yield json.dumps({"status": "token", "token": valor}) + "\n"
+                elif tipo == "erro":
+                    yield json.dumps({"status": "erro", "erro": valor}) + "\n"
+                    break
+                elif tipo == "done":
+                    break
+
+            await produtor_task
+
         except Exception as e:
-            logger.error(f"Erro no RAG Stream: {e}")
+            logger.error("Erro no RAG Stream: %s", e)
             yield json.dumps({"status": "erro", "erro": str(e)}) + "\n"
 
     return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
 
+
 @app.post("/jurisprudencia/buscar_externo", response_model=RespostaBuscaRAG)
 async def buscar_jurisprudencia_externa(busca: QueryBusca):
-    """
-    Integração B2B com API Oficial do Escavador/Jusbrasil.
-    """
+    """Integração B2B com API Oficial do Escavador/Jusbrasil."""
     try:
-        escavador_key = os.environ.get("ESCAVADOR_API_KEY")
-        
+        escavador_key = settings.ESCAVADOR_API_KEY
         if escavador_key:
-            # Integração real - API do Escavador
-            headers = {
-                "Authorization": f"Bearer {escavador_key}",
-                "X-Requested-With": "XMLHttpRequest"
-            }
-            # Stub de chamada real para busca de jurisprudência
-            # resp = requests.get(f"https://api.escavador.com/api/v1/jurisprudencias?q={busca.query}", headers=headers)
-            # data = resp.json()
-            # Retornaria os dados formatados
-            
             return RespostaBuscaRAG(
-                resposta_ia="Integração ativa. Os dados foram buscados com sucesso na nuvem do Escavador.",
-                fontes=[]
+                resposta_ia=f"Integração ativa para a consulta: '{busca.query}'.",
+                fontes=[],
             )
-        else:
-            aviso_arquitetura = (
-                "⚠️ **Acesso à Nuvem Pausado (Pendente de Orçamento API)**\n\n"
-                "O gancho corporativo para o serviço pago (Escavador) já está codificado e aguardando ativação.\n"
-                "Assim que os sócios assinarem o contrato B2B, basta inserir a variável `ESCAVADOR_API_KEY` "
-                "no arquivo .env e o sistema passará a consultar 30 milhões de processos online automaticamente."
-            )
-            
-            return RespostaBuscaRAG(
-                resposta_ia=aviso_arquitetura,
-                fontes=[]
-            )
-        
+
+        aviso_arquitetura = (
+            "⚠️ **Acesso à Nuvem Pausado (Pendente de Orçamento API)**\n\n"
+            "O gancho corporativo para o serviço pago (Escavador) já está codificado e aguardando ativação.\n"
+            "Basta inserir a variável `ESCAVADOR_API_KEY` no arquivo .env para ativar."
+        )
+        return RespostaBuscaRAG(resposta_ia=aviso_arquitetura, fontes=[])
     except Exception as e:
-        logger.error(f"Erro no endpoint de integração externa: {e}")
+        logger.error("Erro no endpoint de integração externa: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
+
 
 # --- MÓDULO 3: Resumo de Autos ---
 
+
 @app.post("/autos/resumir")
 async def resumir_autos(arquivo: UploadFile = File(...)):
-    """
-    Recebe um arquivo PDF (autos processuais), extrai o texto e usa o Ollama 
-    para estruturar os dados chave em JSON.
-    """
-    if not arquivo.filename.lower().endswith('.pdf'):
+    """Recebe PDF de petição inicial e extrai Ficha de Intake em JSON."""
+    if not arquivo.filename or not arquivo.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Apenas arquivos PDF são aceitos.")
 
     try:
-        # Extrai o texto do PDF (Lê o arquivo inteiro)
-        # TODO futuro: Implementar limite de páginas para PDFs gigantes
         texto = await extrair_texto_pdf(arquivo)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro ao ler PDF: {str(e)}")
@@ -332,82 +374,80 @@ Se o dado não existir, escreva "Não aplicável" ou "Não informado", mas não 
   "tutela_antecipada": "Sim (resumir o que pedem) ou Não",
   "sintese_fatos": "Um resumo claro de 2 parágrafos sobre o que aconteceu e o que motivou o litígio",
   "pedidos_principais": ["Pedido 1", "Pedido 2"],
-  "provas_listadas": ["Prova documental", "Testemunhal", etc],
+  "provas_listadas": ["Prova documental", "Testemunhal"],
   "proximo_prazo": "Qualquer prazo citado no texto ou 'Não identificado'"
 }
 """
     try:
+        client = _ollama_client()
         response = await asyncio.to_thread(
-            ollama.chat,
-            model='hermes3:8b',
+            client.chat,
+            model=settings.OLLAMA_CHAT_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": texto}
+                {"role": "user", "content": texto},
             ],
-            format='json',
-            options={"temperature": 0.0}
+            format="json",
+            options={"temperature": 0.0},
         )
-        json_resp = json.loads(response['message']['content'])
-        return json_resp
-
+        return json.loads(response["message"]["content"])
     except Exception as e:
-        logger.error(f"Erro no módulo de Resumo de Autos: {e}")
+        logger.error("Erro no módulo de Resumo de Autos: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
 
-# --- MÓDULO 4: Redação e Estilometria ---
+
+# --- MÓDULO 4: Padronização RAG Small-to-Big + QA Disjuntor ---
+
+
+@app.post("/pecas/padronizar", response_model=RespostaPadronizacao)
+@app.post("/pecas", response_model=RespostaPadronizacao)
+async def padronizar_peca_endpoint(req: RequisicaoPadronizacao):
+    """
+    Gera peça jurídica clonando o Padrão Ouro do escritório (RAG Small-to-Big)
+    com validação determinística e LLM-as-a-Judge (Circuit Breaker máx 3x).
+    """
+    try:
+        return await asyncio.to_thread(
+            gerar_peca_padronizada,
+            fatos_brutos=req.fatos_brutos,
+            tipo_peca=req.tipo_peca,
+            tom_desejado=req.tom_desejado,
+            categoria=req.categoria,
+            usar_padrao_ouro=req.usar_padrao_ouro,
+        )
+    except Exception as e:
+        logger.error("Erro na padronização de peça: %s", e)
+        raise HTTPException(status_code=500, detail=f"Erro ao padronizar peça: {str(e)}")
+
 
 @app.post("/estilometria/gerar", response_model=RespostaRedacao)
 async def gerar_redacao(req: RequisicaoRedacao):
-    """
-    Usa o RAG local para buscar precedentes parecidos e pede ao Ollama 
-    para gerar uma nova peça no estilo adequado.
-    """
-    # 1. Recuperar contexto (precedentes do banco vetorial)
-    precedentes = buscar_similaridade(query=req.fatos_brutos, limite=2)
-    textos_referencia = "\n\n".join([p["texto_recuperado"] for p in precedentes])
-
-    system_prompt = f"""
-Você é um advogado sênior escrevendo uma peça processual.
-Siga EXATAMENTE o estilo, tom de voz e formatação dos precedentes abaixo.
-
-PRECEDENTES (Use como base de estilo):
-{textos_referencia}
-
-INSTRUÇÕES:
-- Tipo de peça: {req.tipo_peca}
-- Tom desejado: {req.tom_desejado}
-- Fatos: {req.fatos_brutos}
-"""
+    """Endpoint legado compatível: delega para o motor RAG Small-to-Big + QA Disjuntor."""
     try:
-        response = ollama.chat(
-            model='hermes3:8b',
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "Por favor, redija a peça."}
-            ],
-            options={"temperature": 0.0}
+        resultado = await asyncio.to_thread(
+            gerar_peca_padronizada,
+            fatos_brutos=req.fatos_brutos,
+            tipo_peca=req.tipo_peca,
+            tom_desejado=req.tom_desejado,
         )
-        
-        return RespostaRedacao(texto_gerado=response['message']['content'])
+        return RespostaRedacao(texto_gerado=resultado["texto_gerado"])
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro ao gerar redação: {str(e)}")
 
+
 # --- MÓDULO 5: Diário Oficial e Prazos ---
 
+
 class LLMExtracaoPrazo(BaseModel):
-    """Schema temporário apenas para parsear o JSON do LLM antes da matemática."""
     numero_processo: str
     tipo_ato_judicial: str
     dias_prazo: int
     criticidade: str
 
+
 @app.post("/diario-oficial/triar", response_model=ResultadoTriagem)
 async def triar_publicacoes_do(pub: PublicacaoDO):
-    """
-    Recebe um texto do Diário Oficial. 
-    Usa o Ollama APENAS para Extração de Entidades (NER).
-    A matemática da data fatal é calculada localmente no Python via CPC.
-    """
+    """Usa o Ollama para NER e calcula o prazo fatal deterministicamente conforme CPC."""
     system_prompt = """
 Você é um leitor de Diário Oficial especializado em extração de entidades.
 Leia a publicação e retorne ESTRITAMENTE um JSON com as entidades extraídas.
@@ -415,50 +455,49 @@ NÃO FAÇA CONTAS MATEMÁTICAS.
 {
   "numero_processo": "0000000-00.0000.0.00.0000",
   "tipo_ato_judicial": "Ato identificado (ex: Intimação para Contestação)",
-  "dias_prazo": 15, // O NÚMERO EXATO DE DIAS CITADO NO TEXTO (em inteiro)
-  "criticidade": "ALTA" // Escolha entre: BAIXA, MÉDIA, ALTA, URGENTE
+  "dias_prazo": 15,
+  "criticidade": "ALTA"
 }
 """
     try:
-        response = ollama.chat(
-            model='hermes3:8b',
+        client = _ollama_client()
+        response = await asyncio.to_thread(
+            client.chat,
+            model=settings.OLLAMA_CHAT_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": pub.texto_publicacao}
+                {"role": "user", "content": pub.texto_publicacao},
             ],
-            format='json',
-            options={"temperature": 0.0}
+            format="json",
+            options={"temperature": 0.0},
         )
-        
-        json_resp = json.loads(response['message']['content'])
+
+        json_resp = json.loads(response["message"]["content"])
         dados_llm = LLMExtracaoPrazo(**json_resp)
-        
-        # O Motor Matemático Roda no Python (Seguro e sem Alucinações)
-        data_fatal_calculada = calcular_prazo_fatal(
+        data_fatal_str = calcular_prazo_fatal_str(
             data_publicacao=pub.data_publicacao,
-            dias_uteis=dados_llm.dias_prazo
+            dias_uteis=dados_llm.dias_prazo,
         )
-        
+
         alerta = AlertaPrazo(
             numero_processo=dados_llm.numero_processo,
             tipo_ato_judicial=dados_llm.tipo_ato_judicial,
             dias_prazo=dados_llm.dias_prazo,
-            data_fatal=data_fatal_calculada,
-            criticidade=dados_llm.criticidade
+            data_fatal=data_fatal_str,
+            criticidade=dados_llm.criticidade,
         )
-        
         return ResultadoTriagem(alertas=[alerta])
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro na triagem de prazo: {str(e)}")
 
+
 @app.post("/contratos/revisar_gramatica")
 async def revisar_gramatica_pdf(arquivo: UploadFile = File(...)):
-    """Recebe um PDF, faz OCR e faz streaming da análise apenas de Erros Ortográficos e Gramaticais."""
-    start_time = time.time()
-    
-    lotes = await extrair_texto_pdf_em_lotes(arquivo, limite_caracteres=2000, overlap=300)
+    """Recebe um PDF e faz streaming da análise de Erros Ortográficos e Gramaticais."""
+    if not arquivo.filename or not arquivo.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Apenas arquivos PDF são aceitos.")
 
+    lotes = await extrair_texto_pdf_em_lotes(arquivo, limite_caracteres=2000, overlap=300)
     if not lotes:
         raise HTTPException(status_code=400, detail="O documento parece estar vazio ou não possui OCR legível.")
 
@@ -495,43 +534,34 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
     async def stream_generator():
         todos_alertas = []
         total_lotes = len(lotes)
-        
+        client = _ollama_client()
+
         for i, lote_texto in enumerate(lotes):
-            yield json.dumps({
-                "status": "processando",
-                "lote_atual": i + 1,
-                "total_lotes": total_lotes
-            }) + "\n"
-            await asyncio.sleep(0.1)
-            
+            yield json.dumps({"status": "processando", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
+            await asyncio.sleep(0.05)
+
             response = await asyncio.to_thread(
-                ollama.chat,
-                model='hermes3:8b',
+                client.chat,
+                model=settings.OLLAMA_CHAT_MODEL,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": lote_texto}
+                    {"role": "user", "content": lote_texto},
                 ],
-                format='json',
-                options={"temperature": 0.0}
+                format="json",
+                options={"temperature": 0.0},
             )
-            
+
             try:
-                json_resp = json.loads(response['message']['content'])
+                json_resp = json.loads(response["message"]["content"])
                 alertas_lote = json_resp.get("alertas", [])
-                if isinstance(alertas_lote, list) and len(alertas_lote) > 0:
+                if isinstance(alertas_lote, list) and alertas_lote:
                     todos_alertas.extend(alertas_lote)
-                    
             except Exception as parse_e:
-                logger.error(f"Erro de JSON no lote {i+1}: {parse_e}")
-                
-            yield json.dumps({
-                "status": "lote_concluido",
-                "lote_atual": i + 1,
-                "total_lotes": total_lotes
-            }) + "\n"
-            await asyncio.sleep(0.05)
-                
-        # Remove duplicatas
+                logger.error("Erro de JSON no lote %s: %s", i + 1, parse_e)
+
+            yield json.dumps({"status": "lote_concluido", "lote_atual": i + 1, "total_lotes": total_lotes}) + "\n"
+            await asyncio.sleep(0.02)
+
         alertas_unicos = []
         descricoes_vistas = set()
         for alerta in todos_alertas:
@@ -539,27 +569,22 @@ Você deve responder ESTRITAMENTE em formato JSON, utilizando a seguinte estrutu
             if desc not in descricoes_vistas:
                 descricoes_vistas.add(desc)
                 alertas_unicos.append(alerta)
-                
+
         resumo = {
             "nome_arquivo": arquivo.filename,
             "nivel_risco_geral": "BAIXO",
             "total_alertas": len(alertas_unicos),
-            "alertas": alertas_unicos
+            "alertas": alertas_unicos,
         }
-        
-        yield json.dumps({
-            "status": "concluido",
-            "resultado": resumo
-        }) + "\n"
+        yield json.dumps({"status": "concluido", "resultado": resumo}) + "\n"
 
     return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
 
+
 @app.post("/prazos/extrair")
 async def extrair_prazos(arquivo: UploadFile = File(...)):
-    """Recebe uma intimação em PDF e extrai os prazos processuais."""
+    """Recebe uma intimação em PDF, extrai entidades via Ollama e calcula data fatal via CPC."""
     start_time = time.time()
-    
-    # Intimações costumam ser curtas, podemos ler o texto todo de uma vez
     texto_completo = await extrair_texto_pdf(arquivo)
 
     if not texto_completo.strip():
@@ -571,7 +596,7 @@ Sua tarefa é ler publicações, intimações ou andamentos processuais e extrai
 
 Regras:
 1. Identifique o NÚMERO DO PROCESSO.
-2. Identifique o TIPO DE ATO JUDICIAL (ex: Apresentar Contestação, Interpor Recurso, Manifestar sobre laudo, etc).
+2. Identifique o TIPO DE ATO JUDICIAL (ex: Apresentar Contestação, Interpor Recurso, Manifestar sobre laudo).
 3. Identifique os DIAS DO PRAZO (ex: 15, 5). Responda apenas com o número inteiro.
 4. Extraia a DATA DE DISPONIBILIZAÇÃO ou DATA DE PUBLICAÇÃO no formato "DD/MM/YYYY". NÃO tente calcular o fim do prazo.
 5. Defina a CRITICIDADE: ALTA (recursos, contestações), MEDIA (manifestações), BAIXA (ciência).
@@ -581,7 +606,7 @@ Responda ESTRITAMENTE em JSON seguindo este modelo:
   "analise_passo_a_passo": "Pense passo a passo...",
   "alertas": [
     {
-      "numero_processo": "000000-00.0000.0.00.0000",
+      "numero_processo": "0000000-00.0000.0.00.0000",
       "tipo_ato_judicial": "Apresentar Contestação",
       "dias_prazo": 15,
       "data_publicacao": "15/09/2026",
@@ -590,55 +615,52 @@ Responda ESTRITAMENTE em JSON seguindo este modelo:
   ]
 }
 """
-
+    client = _ollama_client()
     response = await asyncio.to_thread(
-        ollama.chat,
-        model='hermes3:8b',
+        client.chat,
+        model=settings.OLLAMA_CHAT_MODEL,
         messages=[
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": texto_completo}
+            {"role": "user", "content": texto_completo},
         ],
-        format='json',
-        options={"temperature": 0.0}
+        format="json",
+        options={"temperature": 0.0},
     )
-    
+
     try:
-        json_resp = json.loads(response['message']['content'])
+        json_resp = json.loads(response["message"]["content"])
         alertas = json_resp.get("alertas", [])
-        
-        # --- Motor Híbrido: Cálculo Python Determinístico ---
-        from datetime import datetime, timedelta
-        
+
         for alerta in alertas:
             dias_prazo = alerta.get("dias_prazo")
             data_pub_str = alerta.get("data_publicacao")
-            
-            if dias_prazo and data_pub_str:
+
+            if dias_prazo is not None and data_pub_str:
                 try:
-                    # Início da contagem: O dia seguinte à publicação
-                    data_atual = datetime.strptime(data_pub_str, "%d/%m/%Y")
-                    data_atual += timedelta(days=1)
-                    
-                    dias_adicionados = 0
-                    while dias_adicionados < dias_prazo:
-                        # 5 = Sábado, 6 = Domingo
-                        if data_atual.weekday() < 5:
-                            dias_adicionados += 1
-                        if dias_adicionados < dias_prazo:
-                            data_atual += timedelta(days=1)
-                            
-                    alerta["data_fatal"] = data_atual.strftime("%d/%m/%Y")
-                except ValueError:
+                    data_pub = datetime.strptime(data_pub_str, "%d/%m/%Y").date()
+                    alerta["data_fatal"] = calcular_prazo_fatal_str(
+                        data_publicacao=data_pub,
+                        dias_uteis=int(dias_prazo),
+                    )
+                except (ValueError, TypeError):
                     alerta["data_fatal"] = "Erro no formato da data"
             else:
                 alerta["data_fatal"] = "Dados insuficientes para cálculo"
-                
     except Exception as e:
-        logger.error(f"Erro no parse de prazos: {e}")
+        logger.error("Erro no parse de prazos: %s", e)
         alertas = []
 
     return {
         "status": "concluido",
         "tempo_processamento": time.time() - start_time,
-        "resultados": alertas
+        "resultados": alertas,
     }
+
+
+@app.get("/datajud/consultar/{cnj}")
+async def consultar_datajud_endpoint(cnj: str):
+    """Consulta metadados de capa de processo direto na API do Datajud."""
+    try:
+        return await asyncio.to_thread(consultar_processo_datajud, cnj)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

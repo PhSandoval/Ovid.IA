@@ -1,185 +1,102 @@
+import gc
 import os
 import sys
-import gc
-import json
 import uuid
-import requests
-import psycopg2
-from PyPDF2 import PdfReader
-from psycopg2.extras import Json
-from pgvector.psycopg2 import register_vector
-from dotenv import load_dotenv
+from typing import Any, Dict, List
 
-# Garante que o Python enxergue o pacote backend/app
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if BASE_DIR not in sys.path:
-    sys.path.append(BASE_DIR)
+BACKEND_DIR = os.path.join(BASE_DIR, "backend")
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
 
-from backend.app.services.onedrive_service import listar_arquivos_pasta, baixar_arquivo_memoria
+from app.config import settings
+from app.services.classificador import classificar_documento
+from app.services.embeddings import gerar_embeddings_em_lote
+from app.services.onedrive_service import baixar_arquivo_memoria, listar_arquivos_pasta
+from app.services.parser import extrair_texto_bytes, fatiar_texto_semantico
+from app.services.vector_db import (
+    adicionar_documentos_em_lote,
+    arquivo_ja_processado,
+    close_pool,
+    inicializar_banco,
+)
 
-load_dotenv()
 
-# Configurações do Banco e Ollama
-DB_USER = os.getenv("POSTGRES_USER", "ovidia_user")
-DB_PASS = os.getenv("POSTGRES_PASSWORD", "ovidia_password")
-DB_DB = os.getenv("POSTGRES_DB", "ovidia_db")
-DB_HOST = os.getenv("POSTGRES_HOST", "localhost")
-DB_PORT = os.getenv("POSTGRES_PORT", "5432")
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/embeddings")
-EMBEDDING_MODEL = "nomic-embed-text" # ou o modelo que você preferir usar localmente
+def executar_pipeline(folder_id: str = settings.ONEDRIVE_FOLDER_ID) -> None:
+    print(f"🚀 Iniciando Pipeline ETL Air-Gap (OneDrive -> PostgreSQL/pgvector). Pasta: {folder_id}")
+    inicializar_banco()
 
-def obter_conexao():
-    """Cria e retorna a conexão com o PostgreSQL via psycopg2."""
-    return psycopg2.connect(
-        dbname=DB_DB, user=DB_USER, password=DB_PASS, host=DB_HOST, port=DB_PORT
-    )
+    try:
+        arquivos = listar_arquivos_pasta(folder_id=folder_id, recursivo=True)
+        if not arquivos:
+            print("Nenhum arquivo encontrado ou pasta vazia no OneDrive.")
+            return
 
-def gerar_embedding_ollama(texto: str) -> list:
-    """Faz a chamada HTTP direta para o Ollama local e extrai o vetor de embeddings."""
-    payload = {
-        "model": EMBEDDING_MODEL,
-        "prompt": texto
-    }
-    resp = requests.post(OLLAMA_URL, json=payload)
-    resp.raise_for_status()
-    return resp.json()["embedding"]
+        print(f"📁 Encontrados {len(arquivos)} arquivo(s). Iniciando processamento em memória...")
 
-def arquivo_ja_processado(conn, onedrive_item_id: str) -> bool:
-    """
-    Verifica se o onedrive_item_id já existe na coluna JSONB (metadados).
-    Útil para evitar retrabalho caso o script seja interrompido.
-    """
-    cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT 1 FROM jurisprudencia 
-        WHERE metadados->>'onedrive_item_id' = %s 
-        LIMIT 1;
-        """,
-        (onedrive_item_id,)
-    )
-    existe = cur.fetchone() is not None
-    cur.close()
-    return existe
+        for arq in arquivos:
+            item_id = arq["id"]
+            nome = arq["nome"]
+            caminho_rel = arq.get("caminho_relativo", nome)
+            nome_lower = nome.lower()
 
-def fatiar_texto(texto: str, chunk_size: int = 800, overlap: int = 100) -> list[str]:
-    """Quebra o texto em partes menores para caber na janela de contexto do LLM."""
-    chunks = []
-    start = 0
-    texto_len = len(texto)
-    while start < texto_len:
-        end = min(start + chunk_size, texto_len)
-        chunks.append(texto[start:end])
-        start += (chunk_size - overlap)
-    return chunks
+            if not (nome_lower.endswith(".pdf") or nome_lower.endswith(".docx")):
+                print(f"⏭️ Ignorando {nome} (formato não suportado)")
+                continue
 
-def executar_pipeline(folder_id: str = "root"):
-    print(f"🚀 Iniciando Pipeline ETL Air-Gap. Lendo pasta: {folder_id}")
-    
-    conn = obter_conexao()
-    
-    # Assegura que a extensão pgvector e a tabela existem antes de registrar
-    cur = conn.cursor()
-    cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS jurisprudencia (
-            id UUID PRIMARY KEY,
-            texto TEXT NOT NULL,
-            metadados JSONB,
-            vetor VECTOR
-        );
-    """)
-    conn.commit()
-    cur.close()
-    
-    register_vector(conn)
-    
-    # 1. Lista os arquivos do OneDrive via Graph API
-    arquivos = listar_arquivos_pasta(folder_id)
-    if not arquivos:
-        print("Nenhum arquivo encontrado ou falha de conexão com Graph API.")
-        return
+            if arquivo_ja_processado(item_id):
+                print(f"✅ Arquivo já processado anteriormente: {caminho_rel}. Pulando...")
+                continue
 
-    print(f"📁 Encontrados {len(arquivos)} arquivos. Iniciando processamento...")
-
-    for arq in arquivos:
-        item_id = arq["id"]
-        nome = arq["nome"]
-        mime = arq.get("mime_type", "")
-        
-        # Filtra apenas PDFs
-        if "pdf" not in mime.lower() and not nome.lower().endswith(".pdf"):
-            print(f"⏭️ Ignorando {nome} (Não é PDF)")
-            continue
-            
-        # Controle de Estado (Idempotência)
-        if arquivo_ja_processado(conn, item_id):
-            print(f"✅ Arquivo já processado anteriormente: {nome}. Pulando...")
-            continue
-            
-        print(f"⬇️ Baixando {nome} para a RAM...")
-        
-        try:
-            # 2. Download diretamente para io.BytesIO (In-Memory)
-            buffer_memoria = baixar_arquivo_memoria(item_id)
-            
-            # 3. Extração de Texto com PyPDF2
-            leitor_pdf = PdfReader(buffer_memoria)
-            texto_completo = ""
-            for pagina in leitor_pdf.pages:
-                txt = pagina.extract_text()
-                if txt:
-                    texto_completo += txt + "\n"
-                    
-            # Limpeza estrita de memória pós-extração
-            buffer_memoria.close()
-            del leitor_pdf
-            del buffer_memoria
-            gc.collect()
+            print(f"⬇️ Baixando {caminho_rel} para a Memória RAM...")
+            buffer_memoria = None
+            try:
+                buffer_memoria = baixar_arquivo_memoria(item_id)
+                texto_completo = extrair_texto_bytes(buffer_memoria, nome)
+            finally:
+                if buffer_memoria is not None:
+                    buffer_memoria.close()
+                    del buffer_memoria
+                gc.collect()
 
             if not texto_completo.strip():
-                print(f"⚠️ Aviso: Nenhum texto legível encontrado em {nome}.")
+                print(f"⚠️ Aviso: Nenhum texto legível encontrado em {caminho_rel}.")
                 continue
-                
-            # 4. Fatiamento (Chunking)
-            chunks = fatiar_texto(texto_completo)
-            print(f"✂️ Texto fatiado em {len(chunks)} chunks. Gerando embeddings...")
-            
-            # 5. Geração de Vetores e Ingestão Segura
-            cur = conn.cursor()
-            for chunk in chunks:
-                if not chunk.strip():
-                    continue
-                    
-                vetor = gerar_embedding_ollama(chunk)
-                doc_id = str(uuid.uuid4())
-                
-                # O onedrive_item_id vai pro jsonb para guiar o futuro RAG Small-to-Big
+
+            chunks = fatiar_texto_semantico(texto_completo, limite_caracteres=800, overlap=100)
+            if not chunks:
+                continue
+
+            classificacao = classificar_documento(caminho_relativo=caminho_rel, nome_arquivo=nome)
+            print(f"✂️ {len(chunks)} chunks extraídos. Gerando embeddings via Ollama...")
+            vetores = gerar_embeddings_em_lote(chunks, batch_size=32)
+
+            documentos_lote: List[Dict[str, Any]] = []
+            for idx, (chunk, vetor) in enumerate(zip(chunks, vetores)):
+                doc_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"onedrive://{item_id}#{idx}"))
                 metadados = {
                     "onedrive_item_id": item_id,
                     "nome_arquivo": nome,
-                    "origem": "onedrive"
+                    "caminho_relativo": caminho_rel,
+                    "chunk_index": idx,
+                    "origem": "onedrive",
+                    **classificacao,
                 }
-                
-                cur.execute(
-                    """
-                    INSERT INTO jurisprudencia (id, texto, metadados, vetor)
-                    VALUES (%s, %s, %s, %s)
-                    """,
-                    (doc_id, chunk, Json(metadados), vetor)
+                documentos_lote.append(
+                    {
+                        "id": doc_id,
+                        "texto": chunk,
+                        "metadados": metadados,
+                        "vetor": vetor,
+                    }
                 )
-                
-            conn.commit()
-            cur.close()
-            print(f"🎉 Sucesso! {nome} ingerido no PostgreSQL.")
-            
-        except Exception as e:
-            conn.rollback()
-            print(f"❌ Erro ao processar o arquivo {nome}: {str(e)}")
 
-    conn.close()
-    print("🏁 Pipeline ETL finalizado.")
+            inseridos = adicionar_documentos_em_lote(documentos_lote)
+            print(f"🎉 Sucesso! {caminho_rel}: {inseridos} chunk(s) ingerido(s) no PostgreSQL.")
+    finally:
+        close_pool()
+        print("🏁 Pipeline ETL finalizado.")
+
 
 if __name__ == "__main__":
-    # Inicia a leitura do drive (folder 'root' ou coloque um folder_id real do OneDrive)
-    executar_pipeline(folder_id="root")
+    executar_pipeline()

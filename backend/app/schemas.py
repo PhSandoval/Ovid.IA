@@ -1,5 +1,7 @@
+from datetime import date
+from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import BaseModel
-from typing import List, Dict, Any, Literal
+
 
 class AlertaRisco(BaseModel):
     """Modelo que representa um alerta de risco encontrado em uma cláusula."""
@@ -9,6 +11,7 @@ class AlertaRisco(BaseModel):
     descricao_risco: str
     recomendacao: str
 
+
 class ResumoAuditoria(BaseModel):
     """Modelo que consolida todos os alertas de um documento analisado."""
     nome_arquivo: str
@@ -16,49 +19,92 @@ class ResumoAuditoria(BaseModel):
     total_alertas: int
     alertas: List[AlertaRisco]
 
+
 class DocumentoIndexacao(BaseModel):
     """Modelo para enviar um documento para indexação no motor RAG."""
     texto: str
-    metadados: Dict[str, Any]
+    metadados: Dict[str, Any] = {}
+
+
+class QueryBusca(BaseModel):
+    """Modelo de requisição para busca híbrida no PostgreSQL + pgvector."""
+    query: str
+    limite: int = 3
+    filtros_metadados: Optional[Dict[str, Any]] = None
+    hibrida: bool = True
+
 
 class ResultadoBusca(BaseModel):
-    """Modelo para retornar um resultado de busca semântica."""
+    """Modelo para retornar um resultado de busca semântica/híbrida."""
     texto_recuperado: str
     score: float
     metadados: Dict[str, Any]
+
 
 class RespostaBuscaRAG(BaseModel):
     """Modelo para retornar a resposta final do LLM com base no RAG."""
     resposta_ia: str
     fontes: List[ResultadoBusca]
 
+
 # --- SPRINT 3 SCHEMAS ---
+
 
 class ResumoAutos(BaseModel):
     """Modelo para extração estruturada de dados de uma petição inicial ou autos."""
     parte_autora: str
     parte_re: str
-    valor_causa: float
+    valor_causa: Union[float, str]
     natureza_acao: str
     sintese_fatos: str
     proximo_prazo: str
+
 
 class RequisicaoRedacao(BaseModel):
     """Modelo para a requisição de geração de nova peça jurídica (estilometria)."""
     fatos_brutos: str
     tipo_peca: str
-    tom_desejado: str
+    tom_desejado: str = "Formal Jurídico"
+
 
 class RespostaRedacao(BaseModel):
     """Modelo para o retorno da peça redigida pela IA."""
     texto_gerado: str
 
+
+class RequisicaoPadronizacao(BaseModel):
+    """Modelo de requisição para o módulo RAG Small-to-Big + QA Disjuntor."""
+    fatos_brutos: str
+    tipo_peca: str
+    tom_desejado: str = "Formal Jurídico"
+    categoria: Optional[str] = None
+    usar_padrao_ouro: bool = True
+
+
+class RelatorioQA(BaseModel):
+    """Relatório de auditoria determinística e semântica (LLM-as-a-Judge)."""
+    status: str
+    tentativas: int
+    pontuacao: int
+    alertas_pendentes: List[str]
+    historico_tentativas: List[Dict[str, Any]]
+
+
+class RespostaPadronizacao(BaseModel):
+    """Resposta completa da padronização de peças jurídicas."""
+    texto_gerado: str
+    origem_padrao_ouro: str
+    documento_referencia: Optional[str] = None
+    relatorio_qa: RelatorioQA
+
+
 # --- SPRINT 4 SCHEMAS ---
-from datetime import date
+
 
 class PublicacaoDO(BaseModel):
     texto_publicacao: str
     data_publicacao: date
+
 
 class AlertaPrazo(BaseModel):
     numero_processo: str
@@ -66,6 +112,7 @@ class AlertaPrazo(BaseModel):
     dias_prazo: int
     data_fatal: str
     criticidade: str
+
 
 class ResultadoTriagem(BaseModel):
     alertas: List[AlertaPrazo]

@@ -1,37 +1,80 @@
-import torch
-from sentence_transformers import SentenceTransformer
+import logging
+from typing import List
+import requests
+from app.config import settings
 
-# Detectar melhor hardware disponível (MPS para Mac M-Series, CUDA para Nvidia, ou CPU)
-device = "cpu"
-if torch.backends.mps.is_available():
-    device = "mps"
-elif torch.cuda.is_available():
-    device = "cuda"
+logger = logging.getLogger(__name__)
 
-try:
-    embedder = SentenceTransformer('all-MiniLM-L6-v2', device=device)
-    print(f"Modelo de Embeddings carregado no dispositivo: {device.upper()}")
-except Exception as e:
-    print(f"Erro ao carregar SentenceTransformer: {e}")
-    embedder = None
 
-def gerar_embedding(texto: str) -> list[float]:
-    """
-    Recebe uma string e retorna um vetor (lista de floats) que a representa matematicamente.
-    """
-    if not embedder:
+def _validar_dimensao(vetor: List[float]) -> List[float]:
+    if not vetor:
+        raise ValueError("O servidor Ollama retornou um embedding vazio.")
+    if len(vetor) != settings.EMBEDDING_DIM:
+        logger.warning(
+            "Dimensão de embedding recebida (%s) difere de EMBEDDING_DIM (%s) para o modelo %s.",
+            len(vetor),
+            settings.EMBEDDING_DIM,
+            settings.OLLAMA_EMBEDDING_MODEL,
+        )
+    return [float(x) for x in vetor]
+
+
+def _gerar_embedding_legado(texto: str) -> List[float]:
+    url = f"{settings.OLLAMA_BASE_URL.rstrip('/')}/api/embeddings"
+    payload = {"model": settings.OLLAMA_EMBEDDING_MODEL, "prompt": texto}
+    resp = requests.post(url, json=payload, timeout=settings.OLLAMA_TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+    return _validar_dimensao(data.get("embedding", []))
+
+
+def gerar_embedding(texto: str) -> List[float]:
+    """Gera embedding localmente via Ollama (/api/embed com fallback para /api/embeddings)."""
+    if not texto or not texto.strip():
+        raise ValueError("Texto vazio não pode ser vetorizado.")
+
+    base_url = settings.OLLAMA_BASE_URL.rstrip("/")
+    embed_url = f"{base_url}/api/embed"
+    payload = {"model": settings.OLLAMA_EMBEDDING_MODEL, "input": texto}
+
+    resp = requests.post(embed_url, json=payload, timeout=settings.OLLAMA_TIMEOUT)
+    if resp.status_code == 404:
+        return _gerar_embedding_legado(texto)
+
+    resp.raise_for_status()
+    data = resp.json()
+    embeddings = data.get("embeddings") or []
+    if not embeddings:
+        raise ValueError("Resposta de /api/embed não contém 'embeddings'.")
+    return _validar_dimensao(embeddings[0])
+
+
+def gerar_embeddings_em_lote(textos: List[str], batch_size: int = 32) -> List[List[float]]:
+    """Processa uma lista de textos em lotes usando a API local do Ollama."""
+    if not textos:
         return []
-    
-    vetor = embedder.encode(texto).tolist()
-    return vetor
 
-def gerar_embeddings_em_lote(textos: list[str], batch_size=256) -> list[list[float]]:
-    """
-    Otimização Pesada: Processa uma lista de textos de uma só vez usando batching nativo da placa de vídeo.
-    """
-    if not embedder:
-        return []
-    
-    # O encode() já é otimizado para lidar com listas e batch sizes
-    vetores = embedder.encode(textos, batch_size=batch_size, show_progress_bar=True).tolist()
-    return vetores
+    base_url = settings.OLLAMA_BASE_URL.rstrip("/")
+    embed_url = f"{base_url}/api/embed"
+    todos_vetores: List[List[float]] = []
+
+    for i in range(0, len(textos), batch_size):
+        lote = textos[i : i + batch_size]
+        payload = {"model": settings.OLLAMA_EMBEDDING_MODEL, "input": lote}
+        resp = requests.post(embed_url, json=payload, timeout=settings.OLLAMA_TIMEOUT)
+        if resp.status_code == 404:
+            for item in lote:
+                todos_vetores.append(_gerar_embedding_legado(item))
+            continue
+
+        resp.raise_for_status()
+        data = resp.json()
+        embeddings = data.get("embeddings") or []
+        if len(embeddings) != len(lote):
+            raise ValueError(
+                f"Quantidade de embeddings ({len(embeddings)}) difere do lote enviado ({len(lote)})."
+            )
+        for vec in embeddings:
+            todos_vetores.append(_validar_dimensao(vec))
+
+    return todos_vetores

@@ -11,6 +11,8 @@ chroma_data/
 # Arquivos de Sistema e Testes
 .DS_Store
 *.pdf
+*.mp4
+diagram.png
 .env
 
 # Streamlit e FastAPI caches
